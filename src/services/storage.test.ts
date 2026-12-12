@@ -140,4 +140,63 @@ describe("localStorage poisoning recovery", () => {
     expect(restored?.hourlyUv).toHaveLength(1);
     expect(restored?.hourlyUv[0].uvIndex).toBe(0);
   });
+
+  it("caches weather snapshots across multiple places with LRU cap and expired pruning", async () => {
+    const { loadCachedWeather, saveCachedWeather } = await import("./storage");
+    const fetchedAt = "2026-09-30T04:00:00.000Z";
+    const checkAt = new Date("2026-09-30T06:00:00.000Z");
+
+    const places = Array.from({ length: 7 }, (_, i) => ({
+      id: `city-${i}`,
+      name: `City ${i}`,
+      latitude: 10 + i,
+      longitude: 20 + i,
+      source: "manual" as const
+    }));
+
+    for (let i = 0; i < places.length; i++) {
+      saveCachedWeather(places[i], {
+        uvIndex: i + 1,
+        weatherCode: 0,
+        temperatureC: 20 + i,
+        fetchedAt,
+        timezone: "UTC",
+        hourlyUv: [{ time: fetchedAt, uvIndex: i + 1 }]
+      });
+    }
+
+    // Oldest of 7 places was evicted by the 6-place LRU cap; the 6 most recent remain cached.
+    expect(loadCachedWeather(places[0], checkAt)).toBeNull();
+    expect(loadCachedWeather(places[1], checkAt)?.uvIndex).toBe(2);
+    expect(loadCachedWeather(places[6], checkAt)?.uvIndex).toBe(7);
+  });
+
+  it("preserves in-session sunscreen events when storage writes fail and generates unique IDs", async () => {
+    const { addSunscreenEvent } = await import("./storage");
+    vi.mocked(localStorage.setItem).mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+
+    const when = new Date("2026-09-30T04:00:00.000Z");
+    const first = addSunscreenEvent(when);
+    const second = addSunscreenEvent(when, first);
+
+    expect(first.events).toHaveLength(1);
+    expect(first.events[0].type).toBe("applied");
+    expect(second.events).toHaveLength(2);
+    expect(second.events[1].type).toBe("reapplied");
+    expect(second.events[0].id).not.toBe(second.events[1].id);
+  });
+
+  it("prunes sunscreen logs older than 30 days on save", async () => {
+    const { saveTodayLog } = await import("./storage");
+    store.set("suncheck:log:2026-08-01", JSON.stringify({ date: "2026-08-01", events: [] }));
+    store.set("suncheck:log:2026-09-15", JSON.stringify({ date: "2026-09-15", events: [] }));
+
+    saveTodayLog({ date: "2026-09-30", events: [] });
+
+    expect(store.has("suncheck:log:2026-08-01")).toBe(false);
+    expect(store.has("suncheck:log:2026-09-15")).toBe(true);
+    expect(store.has("suncheck:log:2026-09-30")).toBe(true);
+  });
 });

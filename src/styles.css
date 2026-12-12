@@ -303,6 +303,7 @@ main {
 .history-panel,
 .plain-section {
   padding: 20px;
+  contain: layout style;
 }
 
 /* ---------- Hero ---------- */

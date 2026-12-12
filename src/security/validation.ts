@@ -112,15 +112,29 @@ export function sanitizeUvValue(value: unknown): number | null {
   return Math.max(0, Math.min(15, value));
 }
 
+const MAX_TIMEZONE_CACHE_SIZE = 128;
+const validTimeZoneCache = new Map<string, boolean>();
+
 /** Returns the zone only if this browser can format with it; a bad zone would otherwise crash rendering. */
 export function safeTimeZone(value: unknown): string | undefined {
   if (typeof value !== "string" || !value || value.length > 64) return undefined;
+  const cached = validTimeZoneCache.get(value);
+  if (cached !== undefined) return cached ? value : undefined;
+
+  let isValid = false;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: value });
-    return value;
+    isValid = true;
   } catch {
-    return undefined;
+    isValid = false;
   }
+
+  if (validTimeZoneCache.size >= MAX_TIMEZONE_CACHE_SIZE) {
+    const oldestKey = validTimeZoneCache.keys().next().value;
+    if (oldestKey !== undefined) validTimeZoneCache.delete(oldestKey);
+  }
+  validTimeZoneCache.set(value, isValid);
+  return isValid ? value : undefined;
 }
 
 export function sanitizeWeatherSnapshot(value: WeatherSnapshot): WeatherSnapshot {

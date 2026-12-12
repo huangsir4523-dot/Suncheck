@@ -11,8 +11,24 @@ const REVERSE_GEOCODING_URL = "https://api.bigdatacloud.net/data/reverse-geocode
 export const WEATHER_ATTEMPT_TIMEOUTS_MS = [8_000, 12_000] as const;
 export const FALLBACK_TIMEOUT_MS = 10_000;
 export const RETRY_DELAY_MS = 700;
+const MAX_RETRY_AFTER_MS = 5_000;
 const REVERSE_GEOCODING_TIMEOUT_MS = 8_000;
 const HOUR_MS = 60 * 60 * 1000;
+/** Tolerate small device clock lag relative to remote server time without accepting future readings. */
+const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
+const CITY_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CITY_CACHE_ENTRIES = 24;
+
+interface CityCacheEntry {
+  cachedAt: number;
+  results: SearchResult[];
+}
+
+const citySearchCache = new Map<string, CityCacheEntry>();
+
+export function clearProviderCaches(): void {
+  citySearchCache.clear();
+}
 
 interface ForecastResponse {
   timezone?: string;
@@ -59,10 +75,38 @@ interface AirQualityResponse {
 }
 
 export class HttpError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly retryAfterMs?: number
+  ) {
     super(`Request failed: ${status}`);
     this.name = "HttpError";
   }
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+export function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof Error && error.name === "AbortError") ||
+    (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError")
+  );
+}
+
+function parseRetryAfterMs(header: string | null | undefined): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header.trim());
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.round(seconds * 1000));
+  }
+  return undefined;
 }
 
 function isRetryable(error: unknown): boolean {
@@ -71,29 +115,61 @@ function isRetryable(error: unknown): boolean {
   return true;
 }
 
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
-async function fetchJson(url: URL, timeoutMs: number): Promise<unknown> {
+async function fetchJson(url: URL, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+  if (signal?.aborted) throw createAbortError();
   const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { signal: controller.signal });
-    if (!response.ok) throw new HttpError(response.status);
+    if (!response.ok) {
+      const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
+      throw new HttpError(response.status, retryAfterMs);
+    }
     return await response.json();
+  } catch (error) {
+    if (signal?.aborted) throw createAbortError();
+    throw error;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
-async function fetchJsonWithRetry(url: URL, timeouts: readonly number[] = WEATHER_ATTEMPT_TIMEOUTS_MS): Promise<unknown> {
+async function fetchJsonWithRetry(
+  url: URL,
+  timeouts: readonly number[] = WEATHER_ATTEMPT_TIMEOUTS_MS,
+  signal?: AbortSignal
+): Promise<unknown> {
   let lastError: unknown = new Error("Request was not attempted");
   for (let attempt = 0; attempt < timeouts.length; attempt++) {
-    if (attempt > 0) await wait(RETRY_DELAY_MS * attempt);
+    if (signal?.aborted) throw createAbortError();
+    if (attempt > 0) {
+      const baseDelay = RETRY_DELAY_MS * attempt;
+      const retryAfterMs = lastError instanceof HttpError ? lastError.retryAfterMs : undefined;
+      const delay = retryAfterMs !== undefined ? Math.max(baseDelay, retryAfterMs) : baseDelay;
+      await wait(delay, signal);
+    }
     try {
-      return await fetchJson(url, timeouts[attempt]);
+      return await fetchJson(url, timeouts[attempt], signal);
     } catch (error) {
+      if (signal?.aborted) throw createAbortError();
       lastError = error;
       console.warn(`[Suncheck] Request attempt ${attempt + 1}/${timeouts.length} failed`, url.hostname, error);
       if (!isRetryable(error)) break;
@@ -124,11 +200,15 @@ function assertValidLocation(location: SavedLocation): void {
 }
 
 function currentHourlyUv(hourly: UvPoint[], now: Date): number | null {
-  const point = hourly.find((point) => {
-    const age = now.getTime() - new Date(point.time).getTime();
-    return age >= 0 && age < HOUR_MS;
-  });
-  return sanitizeUvValue(point?.uvIndex);
+  const nowMs = now.getTime();
+  for (const point of hourly) {
+    const age = nowMs - new Date(point.time).getTime();
+    if (age >= 0 && age < HOUR_MS) {
+      const value = sanitizeUvValue(point.uvIndex);
+      if (value !== null) return value;
+    }
+  }
+  return null;
 }
 
 function forecastTime(value: unknown): string | null {
@@ -149,8 +229,9 @@ function locationUrl(base: string, location: SavedLocation): URL {
   return url;
 }
 
-export async function fetchWeather(location: SavedLocation): Promise<WeatherSnapshot> {
+export async function fetchWeather(location: SavedLocation, signal?: AbortSignal): Promise<WeatherSnapshot> {
   assertValidLocation(location);
+  if (signal?.aborted) throw createAbortError();
   const url = locationUrl(FORECAST_URL, location);
   url.searchParams.set("current", "temperature_2m,weather_code,uv_index");
   url.searchParams.set("hourly", "uv_index");
@@ -158,8 +239,10 @@ export async function fetchWeather(location: SavedLocation): Promise<WeatherSnap
   let data: ForecastResponse | null = null;
   let forecastError: unknown = null;
   try {
-    data = (await fetchJsonWithRetry(url)) as ForecastResponse | null;
+    const raw = await fetchJsonWithRetry(url, WEATHER_ATTEMPT_TIMEOUTS_MS, signal);
+    data = typeof raw === "object" && raw !== null ? (raw as ForecastResponse) : null;
   } catch (error) {
+    if (signal?.aborted) throw createAbortError();
     forecastError = error;
   }
 
@@ -172,7 +255,8 @@ export async function fetchWeather(location: SavedLocation): Promise<WeatherSnap
     try {
       const fallbackUrl = locationUrl(AIR_QUALITY_URL, location);
       fallbackUrl.searchParams.set("hourly", "uv_index");
-      const fallback = (await fetchJsonWithRetry(fallbackUrl, [FALLBACK_TIMEOUT_MS])) as AirQualityResponse | null;
+      const rawFallback = await fetchJsonWithRetry(fallbackUrl, [FALLBACK_TIMEOUT_MS], signal);
+      const fallback = typeof rawFallback === "object" && rawFallback !== null ? (rawFallback as AirQualityResponse) : null;
       const fallbackUv = parseHourlyUv(fallback?.hourly);
       if (hasUv(fallbackUv)) {
         hourlyUv = fallbackUv;
@@ -180,6 +264,7 @@ export async function fetchWeather(location: SavedLocation): Promise<WeatherSnap
         uvSource = "airQuality";
       }
     } catch (fallbackError) {
+      if (signal?.aborted) throw createAbortError();
       console.warn("[Suncheck] UV fallback request failed", fallbackError);
     }
   }
@@ -189,7 +274,10 @@ export async function fetchWeather(location: SavedLocation): Promise<WeatherSnap
   const now = new Date();
   const currentTime = forecastTime(data?.current?.time);
   const currentAge = currentTime ? now.getTime() - new Date(currentTime).getTime() : Number.POSITIVE_INFINITY;
-  const currentUv = uvSource === "forecast" && currentAge >= 0 && currentAge < HOUR_MS ? sanitizeUvValue(data?.current?.uv_index) : null;
+  const currentUv =
+    uvSource === "forecast" && currentAge >= -CLOCK_SKEW_TOLERANCE_MS && currentAge < HOUR_MS
+      ? sanitizeUvValue(data?.current?.uv_index)
+      : null;
 
   return sanitizeWeatherSnapshot({
     uvIndex: currentUv ?? currentHourlyUv(hourlyUv, now),
@@ -202,9 +290,19 @@ export async function fetchWeather(location: SavedLocation): Promise<WeatherSnap
   });
 }
 
-export async function searchCities(query: string, language: Language): Promise<SearchResult[]> {
+export async function searchCities(query: string, language: Language, signal?: AbortSignal): Promise<SearchResult[]> {
   const cityInput = safeCityInput(query);
   if (!cityInput) return [];
+  if (signal?.aborted) throw createAbortError();
+
+  const cacheKey = `${language}:${cityInput.toLowerCase()}`;
+  const cached = citySearchCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < CITY_CACHE_TTL_MS) {
+    // Move to most-recently-used position.
+    citySearchCache.delete(cacheKey);
+    citySearchCache.set(cacheKey, cached);
+    return cached.results.map((item) => ({ ...item }));
+  }
 
   const url = new URL(GEOCODING_URL);
   url.searchParams.set("name", cityInput);
@@ -212,20 +310,27 @@ export async function searchCities(query: string, language: Language): Promise<S
   url.searchParams.set("language", language);
   url.searchParams.set("format", "json");
 
-  const data = (await fetchJsonWithRetry(url)) as GeocodingResponse | null;
+  const raw = await fetchJsonWithRetry(url, WEATHER_ATTEMPT_TIMEOUTS_MS, signal);
+  const data = typeof raw === "object" && raw !== null ? (raw as GeocodingResponse) : null;
+  const rawResults = Array.isArray(data?.results) ? data.results : [];
   const results: SearchResult[] = [];
+  const seenIds = new Set<string>();
 
-  for (const result of data?.results ?? []) {
+  for (const result of rawResults) {
+    if (typeof result !== "object" || result === null) continue;
     const latitude = result.latitude;
     const longitude = result.longitude;
     if (!isValidLatitude(latitude) || !isValidLongitude(longitude)) continue;
     const name = safeDisplayText(result.name);
     if (!name) continue;
+    const id = safeDisplayText(result.id) || `${latitude}:${longitude}`;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
     const country = safeDisplayText(result.country);
     const admin1 = safeDisplayText(result.admin1);
 
     results.push({
-      id: safeDisplayText(result.id) || `${latitude}:${longitude}`,
+      id,
       name,
       ...(country ? { country } : {}),
       ...(admin1 ? { admin1 } : {}),
@@ -234,17 +339,29 @@ export async function searchCities(query: string, language: Language): Promise<S
     });
   }
 
-  return results;
+  if (citySearchCache.size >= MAX_CITY_CACHE_ENTRIES) {
+    const oldestKey = citySearchCache.keys().next().value;
+    if (oldestKey !== undefined) citySearchCache.delete(oldestKey);
+  }
+  citySearchCache.set(cacheKey, { cachedAt: Date.now(), results });
+
+  return results.map((item) => ({ ...item }));
 }
 
-export async function reverseGeocodeLocation(location: SavedLocation, language: Language): Promise<SavedLocation | null> {
+export async function reverseGeocodeLocation(
+  location: SavedLocation,
+  language: Language,
+  signal?: AbortSignal
+): Promise<SavedLocation | null> {
   assertValidLocation(location);
+  if (signal?.aborted) throw createAbortError();
   const url = new URL(REVERSE_GEOCODING_URL);
   url.searchParams.set("latitude", String(location.latitude));
   url.searchParams.set("longitude", String(location.longitude));
   url.searchParams.set("localityLanguage", language === "zh" ? "zh" : "en");
 
-  const data = ((await fetchJson(url, REVERSE_GEOCODING_TIMEOUT_MS)) ?? {}) as ReverseGeocodingResponse;
+  const raw = await fetchJson(url, REVERSE_GEOCODING_TIMEOUT_MS, signal);
+  const data = typeof raw === "object" && raw !== null ? (raw as ReverseGeocodingResponse) : {};
   const cityName = safeDisplayText(data.city || data.locality || data.principalSubdivision);
 
   if (!cityName) return null;

@@ -11,6 +11,12 @@ Suncheck is a mobile-first Web App / PWA that answers one daily question: do I n
 
 ## Open-source Research Notes
 
+### December 2026 stability and performance update
+
+- Request cancellation & network resilience: `fetchWeather`, `searchCities`, and `reverseGeocodeLocation` now support `AbortSignal`, immediately cancelling stale HTTP requests and retry backoff waits on city switch, rapid search, or unmount. Added minor server clock-skew tolerance for current UV readings, `Retry-After` handling on rate limits, short-lived LRU caching for city searches, and coarse-location fallback when high-accuracy GPS times out indoors.
+- Storage & offline PWA reliability: upgraded weather caching to a 6-place LRU cache (backward-compatible with legacy single-place entries), preserved in-session sunscreen logs with collision-proof IDs when storage writes are blocked, and pruned sunscreen logs older than 30 days. Updated the service worker (`suncheck-shell-v5`) to refresh cached HTML on online navigations, use stale-while-revalidate for unhashed assets, and skip intercepting `sw.js`. Added a localized React Error Boundary and guarded `404.html` redirect against blocked `sessionStorage`.
+- Rendering & startup performance: cached `Intl.DateTimeFormat` instances and timezone validation, precomputed static UV dial arcs and icon paths, deduplicated `getUvForecastSummary` and hourly forecast parsing with `React.memo`/`useMemo`, paused background 30 s clock ticks while hidden, eliminated dark-mode flash and redundant mount writes, added Open-Meteo `preconnect`, and tree-shook the dev-only `SecurityLab` from production bundles. Validated with 53 unit tests, TypeScript/production build, and live browser checks.
+
 ### November 2026 reliability and design update
 
 - Weather requests retry once with a longer timeout, and non-retryable errors (most 4xx) fail fast. If the main forecast is down or returns no UV, Suncheck falls back to the UV forecast from Open-Meteo's independent air-quality (CAMS) endpoint.

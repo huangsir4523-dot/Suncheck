@@ -56,8 +56,10 @@ export function getUvForecastSummary(points: UvPoint[], now = new Date()): UvFor
 
     if (point.uvIndex < 3) continue;
     const previous = protectionWindows.at(-1);
-    if (previous && previous.endAt.getTime() === hourStart) {
-      previous.endAt = new Date(hourEnd);
+    if (previous && hourStart <= previous.endAt.getTime()) {
+      if (hourEnd > previous.endAt.getTime()) {
+        previous.endAt = new Date(hourEnd);
+      }
     } else {
       protectionWindows.push({ startAt: new Date(hourStart), endAt: new Date(hourEnd) });
     }
@@ -80,9 +82,13 @@ export function getUvForecastSummary(points: UvPoint[], now = new Date()): UvFor
 /** UV for the forecast hour that contains `now`, or null when that hour is missing. */
 export function getUvAt(points: UvPoint[], now = new Date()): number | null {
   const time = now.getTime();
-  const point = points.find((candidate) => {
+  if (!Number.isFinite(time)) return null;
+  for (const candidate of points) {
     const start = new Date(candidate.time).getTime();
-    return Number.isFinite(start) && start <= time && time < start + HOUR_MS;
-  });
-  return typeof point?.uvIndex === "number" && Number.isFinite(point.uvIndex) ? point.uvIndex : null;
+    if (!Number.isFinite(start) || start > time || time >= start + HOUR_MS) continue;
+    if (typeof candidate.uvIndex === "number" && Number.isFinite(candidate.uvIndex) && candidate.uvIndex >= 0) {
+      return candidate.uvIndex;
+    }
+  }
+  return null;
 }

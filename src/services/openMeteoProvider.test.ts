@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchWeather, searchCities } from "./openMeteoProvider";
+import { clearProviderCaches, fetchWeather, isAbortError, searchCities } from "./openMeteoProvider";
 import type { SavedLocation } from "../types";
 
 function jsonResponse(data: unknown, ok = true): Response {
@@ -16,6 +16,7 @@ describe("Open-Meteo provider hardening", () => {
     vi.unstubAllGlobals();
   });
   beforeEach(() => {
+    clearProviderCaches();
     vi.restoreAllMocks();
   });
 
@@ -232,5 +233,105 @@ describe("Open-Meteo provider hardening", () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ timezone: "Not/AZone", hourly: { time: [], uv_index: [] } })));
     const weather = await fetchWeather({ id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" });
     expect(weather.timezone).toBeUndefined();
+  });
+
+  it("aborts in-flight weather requests immediately without retrying or calling fallback", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn(
+      (_url: URL, options: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          options.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = fetchWeather(
+      { id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" },
+      controller.signal
+    );
+    controller.abort();
+
+    let caught: unknown;
+    try {
+      await pending;
+    } catch (error) {
+      caught = error;
+    }
+    expect(isAbortError(caught)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("tolerates small server clock skew while still rejecting far-future current readings", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-30T04:30:00Z"));
+    const city: SavedLocation = { id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" };
+
+    // 2 minutes ahead (small client clock lag): accepted.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          current: { time: "2026-09-30T04:32:00Z", uv_index: 5.5 },
+          hourly: { time: ["2026-09-30T05:00:00Z"], uv_index: [6] }
+        })
+      )
+    );
+    expect((await fetchWeather(city)).uvIndex).toBe(5.5);
+
+    // 1 hour ahead (genuinely future): still rejected.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          current: { time: "2026-09-30T05:30:00Z", uv_index: 9.0 },
+          hourly: { time: ["2026-09-30T05:00:00Z"], uv_index: [6] }
+        })
+      )
+    );
+    expect((await fetchWeather(city)).uvIndex).toBeNull();
+  });
+
+  it("caches successful city searches briefly, deduplicates IDs, and handles non-array results", async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        results: [
+          { id: 10, name: "Tokyo", country: "Japan", latitude: 35.68, longitude: 139.69 },
+          { id: 10, name: "Tokyo Duplicate", country: "Japan", latitude: 35.68, longitude: 139.69 }
+        ]
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const first = await searchCities("Tokyo", "en");
+    const second = await searchCities("tokyo", "en");
+    expect(first).toHaveLength(1);
+    expect(second).toEqual(first);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ results: "unexpected" })));
+    expect(await searchCities("Malformia", "en")).toEqual([]);
+  });
+
+  it("respects numeric Retry-After headers on 429 responses", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-30T04:30:00Z"));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ "retry-after": "2" }),
+        json: async () => ({})
+      } as Response)
+      .mockResolvedValueOnce(jsonResponse({ hourly: { time: ["2026-09-30T04:00:00Z"], uv_index: [4.4] } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = fetchWeather({ id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(500);
+    const weather = await pending;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(weather.uvIndex).toBe(4.4);
   });
 });

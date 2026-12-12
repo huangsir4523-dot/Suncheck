@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   actionText,
   conclusionText,
@@ -11,10 +11,11 @@ import {
   weatherText
 } from "./i18n";
 import { getSunscreenRecommendation } from "./domain/recommendation";
-import { getUvBand, getUvForecastSummary, type UvBand } from "./domain/uvForecast";
+import { getUvBand, getUvForecastSummary, type UvBand, type UvForecastSummary } from "./domain/uvForecast";
 import { getCurrentUv, getUsableWeather, selectWeatherAfterRefresh } from "./domain/weather";
 import {
   fetchWeather,
+  isAbortError,
   locationFromGeolocation,
   reverseGeocodeLocation,
   savedLocationFromSearch,
@@ -23,6 +24,7 @@ import {
 import { INJECTION_TEST_STRINGS, isSafeDisplayText, safeCityInput, safeDisplayText } from "./security/sanitize";
 import { sanitizeLocation } from "./security/validation";
 import {
+  STORAGE_KEYS,
   addSunscreenEvent,
   clearTodayLog,
   loadCachedWeather,
@@ -36,9 +38,10 @@ import {
   saveFavorites,
   saveLastLocation,
   saveSettings,
+  todayKey,
   weatherKey
 } from "./services/storage";
-import { todayKey } from "./services/storage";
+import { formatHour, formatTime } from "./utils/formatters";
 import type {
   AppError,
   DailySunscreenLog,
@@ -46,6 +49,7 @@ import type {
   Language,
   SavedLocation,
   SearchResult,
+  Sensitivity,
   SunscreenType,
   UserSettings,
   WeatherSnapshot
@@ -63,6 +67,13 @@ const HOUR_MS = 60 * 60 * 1000;
 const REFRESH_ON_RESUME_AFTER_MS = 10 * 60 * 1000;
 /** Background retries after a failed refresh: 20 s, 40 s, 60 s. */
 const AUTO_RETRY_DELAYS_MS = [20_000, 40_000, 60_000];
+const NAV_TABS = [
+  ["home", "sun"],
+  ["location", "pin"],
+  ["settings", "sliders"]
+] as const;
+const UV_BANDS = ["low", "moderate", "high", "veryHigh", "extreme"] as const;
+const RETRYABLE_WEATHER_ERRORS = new Set<AppError>(["showingCached", "apiUnavailable", "missingUv", "offline"]);
 
 function cachedWeatherState(location: SavedLocation | null): WeatherState | null {
   if (!location) return null;
@@ -76,21 +87,6 @@ function formatLocation(location: SavedLocation | null, language: Language): str
   const parts = [location.name, location.admin1, location.country].map(safeDisplayText).filter(Boolean);
   // "Shanghai, Shanghai, China" reads better as "Shanghai, China".
   return parts.filter((part, index) => parts.indexOf(part) === index).join(", ");
-}
-
-function formatTime(date: Date, language: Language, timeZone?: string, includeWeekday = false): string {
-  const options: Intl.DateTimeFormatOptions = {
-    ...(includeWeekday ? { weekday: "short" as const } : {}),
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23"
-  };
-  const locale = language === "zh" ? "zh-CN" : "en-US";
-  try {
-    return new Intl.DateTimeFormat(locale, timeZone ? { ...options, timeZone } : options).format(date);
-  } catch {
-    return new Intl.DateTimeFormat(locale, options).format(date);
-  }
 }
 
 function formatTemp(value: number | null): string {
@@ -113,23 +109,43 @@ function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [isLocating, setIsLocating] = useState(false);
   const [isWeatherLoading, setIsWeatherLoading] = useState(false);
-  const [now, setNow] = useState(new Date());
+  const [now, setNow] = useState(() => new Date());
+
+  const isMounted = useRef(true);
   const weatherRequest = useRef(0);
   const locationRequest = useRef(0);
+  const weatherAbort = useRef<AbortController | null>(null);
+  const reverseGeocodeAbort = useRef<AbortController | null>(null);
   const activeLocation = useRef(location);
   const latestWeather = useRef(weatherState);
+  const latestError = useRef<AppError | null>(error);
+  const languageRef = useRef(settings.language);
   const retryTimer = useRef<number | undefined>(undefined);
   const autoRetries = useRef(0);
 
+  // Skip redundant localStorage writes on initial hydration or cross-tab sync updates.
+  const skipSettingsSave = useRef(true);
+  const skipExposureSave = useRef(true);
+  const skipFavoritesSave = useRef(true);
+
   const language = settings.language;
-  const todayLog = log.date === todayKey(now) ? log : { date: todayKey(now), events: [] };
+  languageRef.current = language;
+  latestError.current = error;
+
+  const currentTodayKey = todayKey(now);
+  const todayLog = useMemo(
+    () => (log.date === currentTodayKey ? log : { date: currentTodayKey, events: [] }),
+    [log, currentTodayKey]
+  );
   const lastApplicationAt = todayLog.events.at(-1)?.timestamp;
   // Only show weather that belongs to the selected place.
   const placeWeather = location && weatherState?.key === weatherKey(location) ? weatherState.data : null;
   const weatherAge = placeWeather ? now.getTime() - new Date(placeWeather.fetchedAt).getTime() : Number.POSITIVE_INFINITY;
   const weather = getUsableWeather(placeWeather, now);
   const currentUv = getCurrentUv(weather, now);
-  const uvIsEstimate = currentUv !== null && weatherAge >= HOUR_MS;
+  const uvIsEstimate = currentUv !== null && (weatherAge >= HOUR_MS || weather?.uvIndex === null);
+  const locationLabel = useMemo(() => formatLocation(location, language), [location, language]);
+
   const recommendation = useMemo(
     () =>
       getSunscreenRecommendation({
@@ -143,112 +159,177 @@ function App() {
   );
 
   useEffect(() => {
-    saveSettings(settings);
     document.documentElement.dataset.theme = settings.theme;
     document.documentElement.lang = settings.language === "zh" ? "zh-CN" : "en";
     const themeColor = settings.theme === "dark" ? "#121614" : "#f7f3ea";
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", themeColor);
+    if (skipSettingsSave.current) {
+      skipSettingsSave.current = false;
+      return;
+    }
+    saveSettings(settings);
   }, [settings]);
 
   useEffect(() => {
+    if (skipExposureSave.current) {
+      skipExposureSave.current = false;
+      return;
+    }
     saveExposure(exposure);
   }, [exposure]);
 
   useEffect(() => {
+    if (skipFavoritesSave.current) {
+      skipFavoritesSave.current = false;
+      return;
+    }
     saveFavorites(favorites);
   }, [favorites]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 30000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   useEffect(() => {
     latestWeather.current = weatherState;
   }, [weatherState]);
 
+  // Pause periodic clock ticks while the tab is backgrounded to save mobile battery.
   useEffect(() => {
-    if (location) {
-      void refreshWeather(location);
-    }
-    return () => window.clearTimeout(retryTimer.current);
+    let timer: number | undefined;
+    const stopClock = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const startClock = () => {
+      stopClock();
+      if (document.visibilityState === "visible") {
+        timer = window.setInterval(() => setNow(new Date()), 30_000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        setNow(new Date());
+        startClock();
+      } else {
+        stopClock();
+      }
+    };
+    startClock();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stopClock();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, []);
 
-  function scheduleAutoRetry(nextLocation: SavedLocation) {
+  const refreshWeatherRef = useRef<(nextLocation?: SavedLocation | null, isAutoRetry?: boolean) => Promise<void>>(
+    async () => undefined
+  );
+
+  const scheduleAutoRetry = useCallback((nextLocation: SavedLocation) => {
+    if (!isMounted.current || !navigator.onLine) return;
     const delay = AUTO_RETRY_DELAYS_MS[autoRetries.current];
     if (delay === undefined) return;
     autoRetries.current++;
     retryTimer.current = window.setTimeout(() => {
+      if (!isMounted.current || !navigator.onLine) return;
+      // Do not consume retry attempts while backgrounded; visibilitychange will refresh on return.
+      if (document.visibilityState !== "visible") {
+        autoRetries.current = Math.max(0, autoRetries.current - 1);
+        return;
+      }
       if (activeLocation.current && weatherKey(activeLocation.current) === weatherKey(nextLocation)) {
-        void refreshWeather(activeLocation.current, true);
+        void refreshWeatherRef.current(activeLocation.current, true);
       }
     }, delay);
-  }
+  }, []);
 
-  async function refreshWeather(nextLocation = activeLocation.current, isAutoRetry = false) {
-    if (!nextLocation) return;
-    const key = weatherKey(nextLocation);
-    const request = ++weatherRequest.current;
-    window.clearTimeout(retryTimer.current);
-    if (!isAutoRetry) autoRetries.current = 0;
+  const refreshWeather = useCallback(
+    async (nextLocation = activeLocation.current, isAutoRetry = false) => {
+      if (!nextLocation || !isMounted.current) return;
+      const key = weatherKey(nextLocation);
+      const request = ++weatherRequest.current;
+      window.clearTimeout(retryTimer.current);
+      weatherAbort.current?.abort();
+      if (!isAutoRetry) autoRetries.current = 0;
 
-    // Keep showing what we already have for this place (or its saved copy) while refreshing.
-    const existing = latestWeather.current?.key === key ? latestWeather.current : cachedWeatherState(nextLocation);
-    latestWeather.current = existing;
-    setWeatherState(existing);
+      // Keep showing what we already have for this place (or its saved copy) while refreshing.
+      const existing = latestWeather.current?.key === key ? latestWeather.current : cachedWeatherState(nextLocation);
+      latestWeather.current = existing;
+      setWeatherState(existing);
 
-    if (!navigator.onLine) {
-      console.warn("[Suncheck] Weather refresh skipped: browser is offline");
-      setError("offline");
-      setIsWeatherLoading(false);
-      return;
-    }
-    setIsWeatherLoading(true);
-    setError(null);
-    try {
-      console.info("[Suncheck] Fetching UV/weather", {
-        latitude: nextLocation.latitude,
-        longitude: nextLocation.longitude,
-        label: nextLocation.name
-      });
-      const nextWeather = await fetchWeather(nextLocation);
-      if (request !== weatherRequest.current) return;
-      const checkedAt = new Date();
-      const selected = selectWeatherAfterRefresh(existing?.data ?? null, nextWeather, checkedAt);
-      const nextState = { key, data: selected };
-      latestWeather.current = nextState;
-      setWeatherState(nextState);
-      setNow(checkedAt);
-      if (getCurrentUv(nextWeather, checkedAt) === null) {
-        setError(selected !== nextWeather ? "showingCached" : "missingUv");
-        scheduleAutoRetry(nextLocation);
-        return;
-      }
-      saveCachedWeather(nextLocation, nextWeather);
-      autoRetries.current = 0;
-      console.info("[Suncheck] UV/weather loaded", {
-        uvIndex: nextWeather.uvIndex,
-        uvSource: nextWeather.uvSource,
-        weatherCode: nextWeather.weatherCode
-      });
-    } catch (weatherError) {
-      if (request !== weatherRequest.current) return;
-      console.error("[Suncheck] UV/weather request failed", weatherError);
-      const isInvalidLocation = weatherError instanceof Error && weatherError.message.includes("Invalid location");
-      if (isInvalidLocation) {
-        setError("invalidLocationData");
-        return;
-      }
       if (!navigator.onLine) {
+        console.warn("[Suncheck] Weather refresh skipped: browser is offline");
         setError("offline");
+        setIsWeatherLoading(false);
         return;
       }
-      setError(latestWeather.current?.key === key ? "showingCached" : "apiUnavailable");
-      scheduleAutoRetry(nextLocation);
-    } finally {
-      if (request === weatherRequest.current) setIsWeatherLoading(false);
+
+      const controller = new AbortController();
+      weatherAbort.current = controller;
+      setIsWeatherLoading(true);
+      setError(null);
+      try {
+        console.info("[Suncheck] Fetching UV/weather", {
+          latitude: nextLocation.latitude,
+          longitude: nextLocation.longitude,
+          label: nextLocation.name
+        });
+        const nextWeather = await fetchWeather(nextLocation, controller.signal);
+        if (!isMounted.current || request !== weatherRequest.current) return;
+        const checkedAt = new Date();
+        const selected = selectWeatherAfterRefresh(existing?.data ?? null, nextWeather, checkedAt);
+        const nextState = { key, data: selected };
+        latestWeather.current = nextState;
+        setWeatherState(nextState);
+        setNow(checkedAt);
+        if (getCurrentUv(nextWeather, checkedAt) === null) {
+          setError(selected !== nextWeather ? "showingCached" : "missingUv");
+          scheduleAutoRetry(nextLocation);
+          return;
+        }
+        saveCachedWeather(nextLocation, nextWeather);
+        autoRetries.current = 0;
+        console.info("[Suncheck] UV/weather loaded", {
+          uvIndex: nextWeather.uvIndex,
+          uvSource: nextWeather.uvSource,
+          weatherCode: nextWeather.weatherCode
+        });
+      } catch (weatherError) {
+        if (!isMounted.current || request !== weatherRequest.current || isAbortError(weatherError)) return;
+        console.error("[Suncheck] UV/weather request failed", weatherError);
+        const isInvalidLocation = weatherError instanceof Error && weatherError.message.includes("Invalid location");
+        if (isInvalidLocation) {
+          setError("invalidLocationData");
+          return;
+        }
+        if (!navigator.onLine) {
+          setError("offline");
+          return;
+        }
+        setError(latestWeather.current?.key === key ? "showingCached" : "apiUnavailable");
+        scheduleAutoRetry(nextLocation);
+      } finally {
+        if (weatherAbort.current === controller) weatherAbort.current = null;
+        if (isMounted.current && request === weatherRequest.current) setIsWeatherLoading(false);
+      }
+    },
+    [scheduleAutoRetry]
+  );
+
+  refreshWeatherRef.current = refreshWeather;
+
+  useEffect(() => {
+    isMounted.current = true;
+    if (activeLocation.current) {
+      void refreshWeather(activeLocation.current);
     }
-  }
+    return () => {
+      isMounted.current = false;
+      window.clearTimeout(retryTimer.current);
+      weatherAbort.current?.abort();
+      reverseGeocodeAbort.current?.abort();
+    };
+  }, [refreshWeather]);
 
   function geolocationErrorToAppError(geoError: GeolocationPositionError): AppError {
     if (geoError.code === geoError.PERMISSION_DENIED) return "geolocationDenied";
@@ -257,44 +338,53 @@ function App() {
     return "geolocationUnavailable";
   }
 
-  async function handleGeolocationSuccess(position: GeolocationPosition, request: number) {
-    if (request !== locationRequest.current) return;
-    let gps: SavedLocation;
-    try {
-      gps = locationFromGeolocation(position);
-    } catch (locationError) {
-      console.error("[Suncheck] Browser returned invalid geolocation coordinates", locationError);
-      setError("invalidLocationData");
-      setPage("location");
-      setIsLocating(false);
-      return;
-    }
-    console.info("[Suncheck] Geolocation succeeded", {
-      latitude: gps.latitude,
-      longitude: gps.longitude,
-      accuracy: position.coords.accuracy
-    });
-
-    setLocation(gps);
-    activeLocation.current = gps;
-    saveLastLocation(gps);
-    setPage("home");
-    setError(null);
-    setIsLocating(false);
-    void refreshWeather(gps);
-    try {
-      const named = await reverseGeocodeLocation(gps, language);
-      if (request === locationRequest.current && named) {
-        activeLocation.current = named;
-        setLocation(named);
-        saveLastLocation(named);
+  const handleGeolocationSuccess = useCallback(
+    async (position: GeolocationPosition, request: number) => {
+      if (!isMounted.current || request !== locationRequest.current) return;
+      let gps: SavedLocation;
+      try {
+        gps = locationFromGeolocation(position);
+      } catch (locationError) {
+        console.error("[Suncheck] Browser returned invalid geolocation coordinates", locationError);
+        setError("invalidLocationData");
+        setPage("location");
+        setIsLocating(false);
+        return;
       }
-    } catch {
-      // Weather is independent of the optional city-name lookup.
-    }
-  }
+      console.info("[Suncheck] Geolocation succeeded", {
+        latitude: gps.latitude,
+        longitude: gps.longitude,
+        accuracy: position.coords.accuracy
+      });
 
-  function useCurrentLocation() {
+      setLocation(gps);
+      activeLocation.current = gps;
+      saveLastLocation(gps);
+      setPage("home");
+      setError(null);
+      setIsLocating(false);
+      void refreshWeather(gps);
+
+      reverseGeocodeAbort.current?.abort();
+      const reverseController = new AbortController();
+      reverseGeocodeAbort.current = reverseController;
+      try {
+        const named = await reverseGeocodeLocation(gps, languageRef.current, reverseController.signal);
+        if (isMounted.current && request === locationRequest.current && named) {
+          activeLocation.current = named;
+          setLocation(named);
+          saveLastLocation(named);
+        }
+      } catch {
+        // Weather is independent of the optional city-name lookup.
+      } finally {
+        if (reverseGeocodeAbort.current === reverseController) reverseGeocodeAbort.current = null;
+      }
+    },
+    [refreshWeather]
+  );
+
+  const useCurrentLocation = useCallback(() => {
     console.info("[Suncheck] Use current location clicked");
     if (!("geolocation" in navigator)) {
       console.warn("[Suncheck] Geolocation is not supported by this browser");
@@ -305,44 +395,66 @@ function App() {
     setIsLocating(true);
     setError(null);
     const request = ++locationRequest.current;
+
+    const failLocation = (geoError: GeolocationPositionError) => {
+      if (!isMounted.current || request !== locationRequest.current) return;
+      const appError = geolocationErrorToAppError(geoError);
+      console.warn("[Suncheck] Geolocation failed", {
+        code: geoError.code,
+        message: geoError.message,
+        mappedError: appError
+      });
+      setError(appError);
+      setPage("location");
+      setIsLocating(false);
+    };
+
     navigator.geolocation.getCurrentPosition(
       (position) => {
         void handleGeolocationSuccess(position, request);
       },
       (geoError) => {
-        if (request !== locationRequest.current) return;
-        const appError = geolocationErrorToAppError(geoError);
-        console.warn("[Suncheck] Geolocation failed", {
-          code: geoError.code,
-          message: geoError.message,
-          mappedError: appError
-        });
-        setError(appError);
-        setPage("location");
-        setIsLocating(false);
+        if (!isMounted.current || request !== locationRequest.current) return;
+        // Indoors or on desktops, high-accuracy GPS frequently times out; fall back once to coarse location.
+        if (geoError.code === geoError.TIMEOUT || geoError.code === geoError.POSITION_UNAVAILABLE) {
+          console.info("[Suncheck] High-accuracy geolocation failed, retrying with coarse location");
+          navigator.geolocation.getCurrentPosition(
+            (position) => {
+              void handleGeolocationSuccess(position, request);
+            },
+            failLocation,
+            { enableHighAccuracy: false, timeout: 8_000, maximumAge: 600_000 }
+          );
+          return;
+        }
+        failLocation(geoError);
       },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 300000 }
+      { enableHighAccuracy: true, timeout: 10_000, maximumAge: 300_000 }
     );
-  }
+  }, [handleGeolocationSuccess]);
 
-  function chooseLocation(next: SavedLocation) {
-    try {
-      const safeLocation = sanitizeLocation(next);
-      if (!safeLocation) throw new Error("Invalid location data");
-      locationRequest.current++;
-      activeLocation.current = safeLocation;
-      setIsLocating(false);
-      setLocation(safeLocation);
-      saveLastLocation(safeLocation);
-      setPage("home");
-      void refreshWeather(safeLocation);
-    } catch (locationError) {
-      console.error("[Suncheck] Rejected invalid selected location", locationError);
-      setError("invalidLocationData");
-    }
-  }
+  const chooseLocation = useCallback(
+    (next: SavedLocation) => {
+      try {
+        const safeLocation = sanitizeLocation(next);
+        if (!safeLocation) throw new Error("Invalid location data");
+        locationRequest.current++;
+        reverseGeocodeAbort.current?.abort();
+        activeLocation.current = safeLocation;
+        setIsLocating(false);
+        setLocation(safeLocation);
+        saveLastLocation(safeLocation);
+        setPage("home");
+        void refreshWeather(safeLocation);
+      } catch (locationError) {
+        console.error("[Suncheck] Rejected invalid selected location", locationError);
+        setError("invalidLocationData");
+      }
+    },
+    [refreshWeather]
+  );
 
-  function addFavorite() {
+  const addFavorite = useCallback(() => {
     if (!location) return;
     if (favorites.some((favorite) => favorite.id === location.id)) {
       setNotice(t(language, "alreadyFavorite"));
@@ -351,17 +463,23 @@ function App() {
     const favoriteLocation: SavedLocation = { ...location, source: "favorite" };
     setFavorites([favoriteLocation, ...favorites].slice(0, 3));
     setNotice(t(language, "savedFavorite"));
-  }
+  }, [favorites, language, location]);
 
-  function removeFavorite(id: string) {
-    setFavorites(favorites.filter((favorite) => favorite.id !== id));
-  }
+  const removeFavorite = useCallback((id: string) => {
+    setFavorites((current) => current.filter((favorite) => favorite.id !== id));
+  }, []);
 
-  function recordSunscreen() {
-    setLog(addSunscreenEvent(new Date()));
-    setNow(new Date());
-    setNotice(t(language, "recorded"));
-  }
+  const recordSunscreen = useCallback(() => {
+    const recordedAt = new Date();
+    setLog((current) => addSunscreenEvent(recordedAt, current));
+    setNow(recordedAt);
+    setNotice(t(languageRef.current, "recorded"));
+  }, []);
+
+  const clearHistory = useCallback(() => {
+    setLog(clearTodayLog());
+    setNotice(t(languageRef.current, "dataCleared"));
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
@@ -369,13 +487,18 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  function updateSettings(patch: Partial<UserSettings>) {
+  const updateSettings = useCallback((patch: Partial<UserSettings>) => {
     setSettings((current) => ({ ...current, ...patch }));
-  }
+  }, []);
 
-  function updateExposure(patch: Partial<ExposureContext>) {
+  const updateExposure = useCallback((patch: Partial<ExposureContext>) => {
     setExposure((current) => ({ ...current, ...patch }));
-  }
+  }, []);
+
+  const handleOpenLocation = useCallback(() => setPage("location"), []);
+  const handleManualRefresh = useCallback(() => {
+    void refreshWeather();
+  }, [refreshWeather]);
 
   useEffect(() => {
     function resume() {
@@ -386,19 +509,44 @@ function App() {
       if (!place) return;
       const current = latestWeather.current;
       const age = current ? Date.now() - new Date(current.data.fetchedAt).getTime() : Number.POSITIVE_INFINITY;
+      const needsRetry = latestError.current !== null && RETRYABLE_WEATHER_ERRORS.has(latestError.current);
       // Switching apps should not wipe or re-download data that is still fresh.
-      if (!current || current.key !== weatherKey(place) || age > REFRESH_ON_RESUME_AFTER_MS) void refreshWeather(place);
+      if (!current || current.key !== weatherKey(place) || age > REFRESH_ON_RESUME_AFTER_MS || needsRetry) {
+        void refreshWeather(place);
+      }
     }
     function reconnect() {
       if (activeLocation.current) void refreshWeather(activeLocation.current);
     }
+    function handleOffline() {
+      window.clearTimeout(retryTimer.current);
+    }
+    function syncStorage(event: StorageEvent) {
+      if (!event.key) return;
+      if (event.key === STORAGE_KEYS.settings) {
+        skipSettingsSave.current = true;
+        setSettings(loadSettings());
+      } else if (event.key === STORAGE_KEYS.exposure) {
+        skipExposureSave.current = true;
+        setExposure(loadExposure());
+      } else if (event.key === STORAGE_KEYS.favorites) {
+        skipFavoritesSave.current = true;
+        setFavorites(loadFavorites());
+      } else if (event.key.startsWith(STORAGE_KEYS.logPrefix)) {
+        setLog(loadTodayLog());
+      }
+    }
     window.addEventListener("online", reconnect);
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("storage", syncStorage);
     document.addEventListener("visibilitychange", resume);
     return () => {
       window.removeEventListener("online", reconnect);
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("storage", syncStorage);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, []);
+  }, [refreshWeather]);
 
   const activeButtonLabel = todayLog.events.length > 0 ? t(language, "reappliedButton") : t(language, "appliedButton");
 
@@ -437,7 +585,7 @@ function App() {
                 : errorText(language, error)}
             </span>
             {location && page === "home" && error !== "invalidLocationData" ? (
-              <button type="button" onClick={() => void refreshWeather()} disabled={isWeatherLoading}>
+              <button type="button" onClick={handleManualRefresh} disabled={isWeatherLoading}>
                 {t(language, "retry")}
               </button>
             ) : null}
@@ -450,7 +598,7 @@ function App() {
             <p className="hero-eyebrow">{t(language, "dailyCompanion")}</p>
             <h1>{t(language, "welcomeTitle")}</h1>
             <p className="muted">{t(language, "welcomeBody")}</p>
-            <button className="primary-action" onClick={() => setPage("location")}>{t(language, "chooseCity")}</button>
+            <button className="primary-action" type="button" onClick={handleOpenLocation}>{t(language, "chooseCity")}</button>
           </section>
         ) : null}
         {page === "home" && location ? (
@@ -460,18 +608,18 @@ function App() {
             isLocating={isLocating}
             isWeatherLoading={isWeatherLoading}
             language={language}
-            locationName={formatLocation(location, language)}
+            locationName={locationLabel}
             log={todayLog}
             now={now}
             currentUv={currentUv}
             uvIsEstimate={uvIsEstimate}
             recommendation={recommendation}
-            settings={settings}
+            sensitivity={settings.sensitivity}
             weather={weather}
             onAddFavorite={addFavorite}
-            onChangeLocation={() => setPage("location")}
+            onChangeLocation={handleOpenLocation}
             onRecord={recordSunscreen}
-            onRefresh={() => void refreshWeather()}
+            onRefresh={handleManualRefresh}
             onUpdateExposure={updateExposure}
           />
         ) : null}
@@ -493,25 +641,14 @@ function App() {
             language={language}
             log={todayLog}
             settings={settings}
-            onClearHistory={() => {
-              setLog(clearTodayLog());
-              setNotice(t(language, "dataCleared"));
-              window.setTimeout(() => setNotice(null), 2200);
-            }}
+            onClearHistory={clearHistory}
             onUpdateSettings={updateSettings}
-            showSecurityLab={import.meta.env.DEV}
           />
         ) : null}
       </main>
 
       <nav className="tabbar" aria-label="Primary">
-        {(
-          [
-            ["home", "sun"],
-            ["location", "pin"],
-            ["settings", "sliders"]
-          ] as const
-        ).map(([target, icon]) => (
+        {NAV_TABS.map(([target, icon]) => (
           <button
             className={page === target ? "active" : ""}
             key={target}
@@ -540,7 +677,7 @@ interface HomePageProps {
   locationName: string;
   log: DailySunscreenLog;
   recommendation: ReturnType<typeof getSunscreenRecommendation>;
-  settings: UserSettings;
+  sensitivity: Sensitivity;
   weather: WeatherSnapshot | null;
   onAddFavorite: () => void;
   onChangeLocation: () => void;
@@ -561,7 +698,7 @@ function HomePage({
   locationName,
   log,
   recommendation,
-  settings,
+  sensitivity,
   weather,
   onAddFavorite,
   onChangeLocation,
@@ -692,7 +829,14 @@ function HomePage({
         </button>
       </section>
 
-      <DailyUvPlan exposure={exposure} language={language} settings={settings} weather={weather} now={now} />
+      <DailyUvPlan
+        currentUv={currentUv}
+        sweatingOrSwimming={exposure.sweatingOrSwimming}
+        language={language}
+        sensitivity={sensitivity}
+        weather={weather}
+        now={now}
+      />
 
       <UvTrend language={language} weather={weather} now={now} />
 
@@ -713,6 +857,8 @@ function HomePage({
 }
 
 const UV_DIAL_MAX = 12;
+const UV_DIAL_RADIUS = 84;
+const UV_DIAL_CENTER = { x: 100, y: 100 };
 const UV_DIAL_BANDS: Array<{ band: UvBand; from: number; to: number }> = [
   { band: "low", from: 0, to: 3 },
   { band: "moderate", from: 3, to: 6 },
@@ -721,28 +867,31 @@ const UV_DIAL_BANDS: Array<{ band: UvBand; from: number; to: number }> = [
   { band: "extreme", from: 11, to: UV_DIAL_MAX }
 ];
 
-function UvDial({ uv, language, loading }: { uv: number | null; language: Language; loading: boolean }) {
-  const radius = 84;
-  const center = { x: 100, y: 100 };
-  const point = (value: number) => {
-    const angle = Math.PI * (1 - Math.min(Math.max(value, 0), UV_DIAL_MAX) / UV_DIAL_MAX);
-    return { x: center.x + radius * Math.cos(angle), y: center.y - radius * Math.sin(angle) };
+function uvDialPoint(value: number) {
+  const angle = Math.PI * (1 - Math.min(Math.max(value, 0), UV_DIAL_MAX) / UV_DIAL_MAX);
+  return { x: UV_DIAL_CENTER.x + UV_DIAL_RADIUS * Math.cos(angle), y: UV_DIAL_CENTER.y - UV_DIAL_RADIUS * Math.sin(angle) };
+}
+
+const UV_DIAL_SEGMENTS = UV_DIAL_BANDS.map((segment) => {
+  const start = uvDialPoint(segment.from + 0.12);
+  const end = uvDialPoint(segment.to - 0.12);
+  return {
+    band: segment.band,
+    d: `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${UV_DIAL_RADIUS} ${UV_DIAL_RADIUS} 0 0 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`
   };
-  const arc = (from: number, to: number) => {
-    const start = point(from);
-    const end = point(to);
-    return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${radius} ${radius} 0 0 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
-  };
+});
+
+const UvDial = memo(function UvDial({ uv, language, loading }: { uv: number | null; language: Language; loading: boolean }) {
   const band = uv === null ? null : getUvBand(uv);
-  const marker = uv === null ? null : point(uv);
+  const marker = uv === null ? null : uvDialPoint(uv);
 
   return (
     <div className={`uv-dial ${band ? `dial-${band}` : "dial-empty"} ${loading ? "is-loading" : ""}`}>
       <svg viewBox="0 0 200 112" role="img" aria-label={uv === null ? t(language, "dataUnavailable") : `${t(language, "uvIndex")} ${uv.toFixed(1)}`}>
-        {UV_DIAL_BANDS.map((segment) => (
+        {UV_DIAL_SEGMENTS.map((segment) => (
           <path
             className={`dial-band uv-${segment.band} ${band === segment.band ? "is-active" : ""}`}
-            d={arc(segment.from + 0.12, segment.to - 0.12)}
+            d={segment.d}
             key={segment.band}
           />
         ))}
@@ -754,41 +903,42 @@ function UvDial({ uv, language, loading }: { uv: number | null; language: Langua
       </div>
     </div>
   );
-}
+});
 
 type IconName = "sun" | "moon" | "pin" | "sliders" | "refresh" | "drop" | "star";
 
-function Icon({ name }: { name: IconName }) {
-  const paths: Record<IconName, React.ReactNode> = {
-    sun: (
-      <>
-        <circle cx="12" cy="12" r="4" />
-        <path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4" />
-      </>
-    ),
-    moon: <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" />,
-    pin: (
-      <>
-        <path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11Z" />
-        <circle cx="12" cy="10" r="2.3" />
-      </>
-    ),
-    sliders: <path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4" />,
-    refresh: (
-      <>
-        <path d="M20 12a8 8 0 1 1-2.35-5.65" />
-        <path d="M20 4v4.5h-4.5" />
-      </>
-    ),
-    drop: <path d="M12 3.5s6 6.4 6 10.5a6 6 0 0 1-12 0c0-4.1 6-10.5 6-10.5Z" />,
-    star: <path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.4L12 16l-4.9 2.7 1.1-5.4-4-3.7 5.4-.6L12 4Z" />
-  };
+const ICON_PATHS: Record<IconName, React.ReactNode> = {
+  sun: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4" />
+    </>
+  ),
+  moon: <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" />,
+  pin: (
+    <>
+      <path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11Z" />
+      <circle cx="12" cy="10" r="2.3" />
+    </>
+  ),
+  sliders: <path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4" />,
+  refresh: (
+    <>
+      <path d="M20 12a8 8 0 1 1-2.35-5.65" />
+      <path d="M20 4v4.5h-4.5" />
+    </>
+  ),
+  drop: <path d="M12 3.5s6 6.4 6 10.5a6 6 0 0 1-12 0c0-4.1 6-10.5 6-10.5Z" />,
+  star: <path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.4L12 16l-4.9 2.7 1.1-5.4-4-3.7 5.4-.6L12 4Z" />
+};
+
+const Icon = memo(function Icon({ name }: { name: IconName }) {
   return (
     <svg className="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-      {paths[name]}
+      {ICON_PATHS[name]}
     </svg>
   );
-}
+});
 
 interface SegmentedProps {
   label: string;
@@ -797,7 +947,7 @@ interface SegmentedProps {
   onChange: (value: string) => void;
 }
 
-function Segmented({ label, value, options, onChange }: SegmentedProps) {
+const Segmented = memo(function Segmented({ label, value, options, onChange }: SegmentedProps) {
   return (
     <div className="segmented-wrap" role="group" aria-label={label || undefined}>
       {label ? <span>{label}</span> : null}
@@ -816,16 +966,15 @@ function Segmented({ label, value, options, onChange }: SegmentedProps) {
       </div>
     </div>
   );
-}
+});
 
 function protectionTips(
-  weather: WeatherSnapshot | null,
-  exposure: ExposureContext,
-  settings: UserSettings,
-  now: Date
+  summary: UvForecastSummary,
+  currentUv: number | null,
+  sweatingOrSwimming: boolean,
+  sensitivity: Sensitivity
 ): string[] {
-  const summary = getUvForecastSummary(weather?.hourlyUv ?? [], now);
-  const values = [getCurrentUv(weather, now), summary.peakUv].filter((value): value is number => typeof value === "number");
+  const values = [currentUv, summary.peakUv].filter((value): value is number => typeof value === "number");
   if (values.length === 0) return ["protectionCheckLater"];
 
   const highestUv = Math.max(...values);
@@ -834,26 +983,31 @@ function protectionTips(
   const tips = ["protectionSunscreen", "protectionShade", "protectionEyes"];
   if (highestUv >= 6) tips.push("protectionClothing");
   if (highestUv >= 8) tips.push("protectionAvoidPeak");
-  if (exposure.sweatingOrSwimming) tips.push("protectionWater");
-  if (settings.sensitivity === "burns") tips.push("protectionSensitive");
+  if (sweatingOrSwimming) tips.push("protectionWater");
+  if (sensitivity === "burns") tips.push("protectionSensitive");
   return tips;
 }
 
-function DailyUvPlan({
-  exposure,
+const DailyUvPlan = memo(function DailyUvPlan({
+  currentUv,
+  sweatingOrSwimming,
   language,
-  settings,
+  sensitivity,
   weather,
   now
 }: {
-  exposure: ExposureContext;
+  currentUv: number | null;
+  sweatingOrSwimming: boolean;
   language: Language;
-  settings: UserSettings;
+  sensitivity: Sensitivity;
   weather: WeatherSnapshot | null;
   now: Date;
 }) {
-  const summary = getUvForecastSummary(weather?.hourlyUv ?? [], now);
-  const tips = protectionTips(weather, exposure, settings, now);
+  const summary = useMemo(() => getUvForecastSummary(weather?.hourlyUv ?? [], now), [weather?.hourlyUv, now]);
+  const tips = useMemo(
+    () => protectionTips(summary, currentUv, sweatingOrSwimming, sensitivity),
+    [summary, currentUv, sweatingOrSwimming, sensitivity]
+  );
   const timezone = weather?.timezone;
 
   return (
@@ -871,10 +1025,16 @@ function DailyUvPlan({
         <div>
           <span>{t(language, "protectionWindow")}</span>
           {summary.protectionWindows.length ? (
-            <ul className="protection-windows">{summary.protectionWindows.map((window) => (
-              <li key={window.startAt.toISOString()}>{formatTime(window.startAt, language, timezone, true)} – {formatTime(window.endAt, language, timezone, true)}</li>
-            ))}</ul>
-          ) : <strong>{summary.peakUv === null ? "--" : t(language, summary.hasIncompleteCoverage ? "partialLow" : "allDayLow")}</strong>}
+            <ul className="protection-windows">
+              {summary.protectionWindows.map((window) => (
+                <li key={window.startAt.toISOString()}>
+                  {formatTime(window.startAt, language, timezone, true)} – {formatTime(window.endAt, language, timezone, true)}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <strong>{summary.peakUv === null ? "--" : t(language, summary.hasIncompleteCoverage ? "partialLow" : "allDayLow")}</strong>
+          )}
         </div>
       </div>
       <p className="forecast-note">{t(language, "forecastTimezone", { zone: timezone || "UTC" })}</p>
@@ -889,21 +1049,32 @@ function DailyUvPlan({
       </div>
     </section>
   );
-}
+});
 
-function UvTrend({ language, weather, now }: { language: Language; weather: WeatherSnapshot | null; now: Date }) {
-  const points = (() => {
-    const start = now.getTime() - 60 * 60 * 1000;
-    const end = now.getTime() + 12 * 60 * 60 * 1000;
-    return (weather?.hourlyUv ?? [])
-      .filter((point) => {
-        const time = new Date(point.time).getTime();
-        return time >= start && time <= end;
-      })
-      .slice(0, 13);
-  })();
+const UvTrend = memo(function UvTrend({ language, weather, now }: { language: Language; weather: WeatherSnapshot | null; now: Date }) {
+  // Parse, sort, and deduplicate hourly timestamps once per forecast snapshot.
+  const parsedHourly = useMemo(() => {
+    const seen = new Set<number>();
+    const items: Array<{ time: string; date: Date; timeMs: number; uvIndex: number | null }> = [];
+    for (const point of weather?.hourlyUv ?? []) {
+      const date = new Date(point.time);
+      const timeMs = date.getTime();
+      if (!Number.isFinite(timeMs) || seen.has(timeMs)) continue;
+      seen.add(timeMs);
+      items.push({ time: point.time, date, timeMs, uvIndex: point.uvIndex });
+    }
+    items.sort((left, right) => left.timeMs - right.timeMs);
+    return items;
+  }, [weather?.hourlyUv]);
 
-  const maxUv = Math.max(8, ...points.map((point) => point.uvIndex ?? 0));
+  const nowMs = now.getTime();
+  const points = useMemo(() => {
+    const start = nowMs - HOUR_MS;
+    const end = nowMs + 12 * HOUR_MS;
+    return parsedHourly.filter((point) => point.timeMs >= start && point.timeMs <= end).slice(0, 13);
+  }, [parsedHourly, nowMs]);
+
+  const maxUv = useMemo(() => Math.max(8, ...points.map((point) => point.uvIndex ?? 0)), [points]);
 
   return (
     <section className="trend-panel">
@@ -914,14 +1085,15 @@ function UvTrend({ language, weather, now }: { language: Language; weather: Weat
         <div className="uv-bars" role="list" aria-label={t(language, "uvTrend")} tabIndex={0}>
           {points.map((point) => {
             const uv = point.uvIndex;
-            const hour = new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en-US", {
-              hour: "2-digit",
-              timeZone: weather?.timezone
-            }).format(new Date(point.time));
-            const pointStart = new Date(point.time).getTime();
-            const isNow = pointStart <= now.getTime() && now.getTime() < pointStart + HOUR_MS;
+            const hour = formatHour(point.date, language, weather?.timezone);
+            const isNow = point.timeMs <= nowMs && nowMs < point.timeMs + HOUR_MS;
             return (
-              <div className={`uv-bar ${isNow ? "is-now" : ""}`} key={point.time} role="listitem" aria-label={`${formatTime(new Date(point.time), language, weather?.timezone, true)}: ${uv === null ? t(language, "dataUnavailable") : `UV ${uv.toFixed(1)}`}`}>
+              <div
+                className={`uv-bar ${isNow ? "is-now" : ""}`}
+                key={point.time}
+                role="listitem"
+                aria-label={`${formatTime(point.date, language, weather?.timezone, true)}: ${uv === null ? t(language, "dataUnavailable") : `UV ${uv.toFixed(1)}`}`}
+              >
                 <small className="uv-value">{uv === null ? "—" : uv.toFixed(1)}</small>
                 <div className="uv-bar-track">
                   <span className={`uv-fill uv-${uv === null ? "missing" : getUvBand(uv)}`} style={{ height: `${Math.max(8, ((uv ?? 0) / maxUv) * 100)}%` }} />
@@ -932,13 +1104,20 @@ function UvTrend({ language, weather, now }: { language: Language; weather: Weat
           })}
         </div>
       )}
-      <div className="uv-legend">{(["low", "moderate", "high", "veryHigh", "extreme"] as const).map((band) => <span key={band}><i className={`uv-fill uv-${band}`} aria-hidden="true" />{t(language, `band_${band}`)}</span>)}</div>
+      <div className="uv-legend">
+        {UV_BANDS.map((band) => (
+          <span key={band}>
+            <i className={`uv-fill uv-${band}`} aria-hidden="true" />
+            {t(language, `band_${band}`)}
+          </span>
+        ))}
+      </div>
       <p className="forecast-note">{t(language, "hourlyForecastNote")}</p>
     </section>
   );
-}
+});
 
-function Timeline({ language, log }: { language: Language; log: DailySunscreenLog }) {
+const Timeline = memo(function Timeline({ language, log }: { language: Language; log: DailySunscreenLog }) {
   if (log.events.length === 0) return <p className="empty">{t(language, "noHistory")}</p>;
   return (
     <ol className="timeline">
@@ -950,7 +1129,7 @@ function Timeline({ language, log }: { language: Language; log: DailySunscreenLo
       ))}
     </ol>
   );
-}
+});
 
 interface LocationPageProps {
   favorites: SavedLocation[];
@@ -975,28 +1154,47 @@ function LocationPage({
   const [results, setResults] = useState<SearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<AppError | null>(null);
+  const searchRequest = useRef(0);
+  const searchAbort = useRef<AbortController | null>(null);
+  const isMounted = useRef(true);
+
+  useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+      searchAbort.current?.abort();
+    };
+  }, []);
 
   async function submitSearch(event: React.FormEvent) {
     event.preventDefault();
     const safeQuery = safeCityInput(query);
     setQuery(safeQuery);
+    searchAbort.current?.abort();
+    const request = ++searchRequest.current;
     if (!safeQuery) {
       setResults([]);
       setSearchError("cityNotFound");
+      setIsSearching(false);
       return;
     }
+    const controller = new AbortController();
+    searchAbort.current = controller;
     setSearchError(null);
     setIsSearching(true);
     try {
-      const nextResults = await searchCities(safeQuery, language);
+      const nextResults = await searchCities(safeQuery, language, controller.signal);
+      if (!isMounted.current || request !== searchRequest.current) return;
       setResults(nextResults);
       if (nextResults.length === 0) setSearchError("cityNotFound");
     } catch (searchError) {
+      if (!isMounted.current || request !== searchRequest.current || isAbortError(searchError)) return;
       console.error("[Suncheck] City search failed", searchError);
       const isInvalidLocation = searchError instanceof Error && searchError.message.includes("Invalid location");
       setSearchError(isInvalidLocation ? "invalidLocationData" : navigator.onLine ? "apiUnavailable" : "offline");
     } finally {
-      setIsSearching(false);
+      if (searchAbort.current === controller) searchAbort.current = null;
+      if (isMounted.current && request === searchRequest.current) setIsSearching(false);
     }
   }
 
@@ -1021,7 +1219,9 @@ function LocationPage({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
-          <button type="submit" disabled={isSearching || !query.trim()} aria-busy={isSearching}>{isSearching ? "..." : t(language, "searchCity")}</button>
+          <button type="submit" disabled={isSearching || !query.trim()} aria-busy={isSearching}>
+            {isSearching ? "..." : t(language, "searchCity")}
+          </button>
         </form>
         {searchError ? <p className="error-text">{errorText(language, searchError)}</p> : null}
         <div className="list">
@@ -1060,10 +1260,9 @@ interface SettingsPageProps {
   settings: UserSettings;
   onClearHistory: () => void;
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
-  showSecurityLab: boolean;
 }
 
-function SettingsPage({ language, log, settings, onClearHistory, onUpdateSettings, showSecurityLab }: SettingsPageProps) {
+function SettingsPage({ language, log, settings, onClearHistory, onUpdateSettings }: SettingsPageProps) {
   return (
     <div className="page">
       <section className="plain-section">
@@ -1137,7 +1336,7 @@ function SettingsPage({ language, log, settings, onClearHistory, onUpdateSetting
         <p className="muted">{t(language, "attribution")}</p>
       </section>
 
-      {showSecurityLab ? <SecurityLab /> : null}
+      {import.meta.env.DEV ? <SecurityLab /> : null}
     </div>
   );
 }

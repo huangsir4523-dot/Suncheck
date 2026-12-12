@@ -53,6 +53,20 @@ function drawIcon(size) {
   const radius = size * 0.17;
   const ring = size * 0.026;
   const rayWidth = size * 0.022;
+  const smileY = size * 0.77;
+  const smileScaleX = size * 0.19;
+  const smileCurve = size * 0.035;
+  const smileThickness = size * 0.018;
+  const rays = [
+    [0, -1, cx, cy - radius - size * 0.09, size * 0.12],
+    [0, 1, cx, cy + radius + size * 0.09, size * 0.12],
+    [-1, 0, cx - radius - size * 0.09, cy, size * 0.12],
+    [1, 0, cx + radius + size * 0.09, cy, size * 0.12],
+    [0.707, 0.707, cx + radius * 0.95, cy + radius * 0.95, size * 0.12],
+    [-0.707, 0.707, cx - radius * 0.95, cy + radius * 0.95, size * 0.12],
+    [0.707, -0.707, cx + radius * 0.95, cy - radius * 0.95, size * 0.12],
+    [-0.707, -0.707, cx - radius * 0.95, cy - radius * 0.95, size * 0.12]
+  ];
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -60,17 +74,6 @@ function drawIcon(size) {
       const dy = y - cy;
       const d = Math.hypot(dx, dy);
       if (Math.abs(d - radius) <= ring) setPixel(x, y, ink);
-
-      const rays = [
-        [0, -1, cx, cy - radius - size * 0.09, size * 0.12],
-        [0, 1, cx, cy + radius + size * 0.09, size * 0.12],
-        [-1, 0, cx - radius - size * 0.09, cy, size * 0.12],
-        [1, 0, cx + radius + size * 0.09, cy, size * 0.12],
-        [0.707, 0.707, cx + radius * 0.95, cy + radius * 0.95, size * 0.12],
-        [-0.707, 0.707, cx - radius * 0.95, cy + radius * 0.95, size * 0.12],
-        [0.707, -0.707, cx + radius * 0.95, cy - radius * 0.95, size * 0.12],
-        [-0.707, -0.707, cx - radius * 0.95, cy - radius * 0.95, size * 0.12]
-      ];
 
       for (const [vx, vy, sx, sy, len] of rays) {
         const px = x - sx;
@@ -80,10 +83,11 @@ function drawIcon(size) {
         if (along > 0 && along < len && off < rayWidth) setPixel(x, y, ink);
       }
 
-      const smileY = size * 0.77;
-      const smileDx = (x - cx) / (size * 0.19);
-      const targetY = smileY + Math.pow(smileDx, 2) * size * 0.035;
-      if (Math.abs(y - targetY) < size * 0.018 && Math.abs(smileDx) < 1) setPixel(x, y, ink);
+      const smileDx = dx / smileScaleX;
+      if (Math.abs(smileDx) < 1) {
+        const targetY = smileY + smileDx * smileDx * smileCurve;
+        if (Math.abs(y - targetY) < smileThickness) setPixel(x, y, ink);
+      }
     }
   }
 

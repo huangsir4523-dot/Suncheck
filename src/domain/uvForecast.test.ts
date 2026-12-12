@@ -73,4 +73,30 @@ describe("UV forecast analysis", () => {
     expect(getUvAt(points, new Date("2026-09-30T05:10:00Z"))).toBeNull();
     expect(getUvAt(points, new Date("2026-09-30T07:00:00Z"))).toBeNull();
   });
+
+  it("merges duplicate or overlapping protection hours without duplicating windows", () => {
+    const now = new Date("2026-09-30T08:00:00Z");
+    const summary = getUvForecastSummary(
+      [
+        { time: "2026-09-30T08:00:00.000Z", uvIndex: 4.5 },
+        { time: "2026-09-30T08:00:00.000Z", uvIndex: 5.2 },
+        { time: "2026-09-30T08:30:00.000Z", uvIndex: 6.0 },
+        { time: "2026-09-30T09:00:00.000Z", uvIndex: 4.0 }
+      ],
+      now
+    );
+
+    expect(summary.protectionWindows.map((w) => [w.startAt.toISOString(), w.endAt.toISOString()])).toEqual([
+      ["2026-09-30T08:00:00.000Z", "2026-09-30T10:00:00.000Z"]
+    ]);
+  });
+
+  it("ignores negative UV values and skips null duplicates in getUvAt", () => {
+    const points = [
+      { time: "2026-09-30T04:00:00.000Z", uvIndex: null },
+      { time: "2026-09-30T04:00:00.000Z", uvIndex: -2 },
+      { time: "2026-09-30T04:00:00.000Z", uvIndex: 3.7 }
+    ];
+    expect(getUvAt(points, new Date("2026-09-30T04:15:00Z"))).toBe(3.7);
+  });
 });
