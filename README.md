@@ -19,7 +19,7 @@ Suncheck is a mobile-first Web App / PWA that answers one daily question: do I n
 
 ### November 2026 reliability and design update
 
-- Weather requests retry once with a longer timeout, and non-retryable errors (most 4xx) fail fast. If the main forecast is down or returns no UV, Suncheck falls back to the UV forecast from Open-Meteo's independent air-quality (CAMS) endpoint.
+- Weather requests retry once with a longer timeout, and non-retryable errors (most 4xx) fail fast. UV data comes primarily from Open-Meteo's independent air-quality (CAMS) endpoint in parallel with the main weather forecast (falling back to forecast UV when CAMS is unavailable, with preceding-hour timestamps aligned).
 - The last successful forecast is saved per place (rounded coordinates) for up to 12 hours. It appears immediately on launch, stays on screen during refreshes and failed refreshes, and failed refreshes retry automatically after 20, 40 and 60 seconds.
 - When the last reading is more than an hour old, current UV comes from the saved hourly forecast for the current hour and is labelled as such. Returning to the app refreshes only data older than 10 minutes, so switching apps no longer blanks the screen.
 - The service worker no longer intercepts cross-origin API requests. Unknown time zones from the API or storage are discarded instead of crashing date formatting.

@@ -15,7 +15,8 @@ const missing: WeatherSnapshot = { ...cached, fetchedAt: now.toISOString(), uvIn
 describe("weather cache and current UV", () => {
   it("uses the current forecast hour instead of an old high reading", () => {
     expect(getCurrentUv(cached, now)).toBe(1);
-    expect(getCurrentUv({ ...cached, fetchedAt: "2026-11-26T11:00:00Z" }, now)).toBe(9);
+    expect(getCurrentUv({ ...cached, fetchedAt: "2026-11-26T11:20:00Z" }, now)).toBe(9);
+    expect(getCurrentUv({ ...cached, fetchedAt: "2026-11-26T11:00:00Z" }, now)).toBe(1);
     expect(getCurrentUv({ ...cached, fetchedAt: "2026-11-26T10:30:00Z" }, now)).toBe(1);
     expect(getCurrentUv({ ...cached, hourlyUv: [] }, now)).toBeNull();
   });

@@ -12,7 +12,7 @@ import {
 } from "./i18n";
 import { getSunscreenRecommendation } from "./domain/recommendation";
 import { getUvBand, getUvForecastSummary, type UvBand, type UvForecastSummary } from "./domain/uvForecast";
-import { getCurrentUv, getUsableWeather, selectWeatherAfterRefresh } from "./domain/weather";
+import { CURRENT_UV_MAX_AGE_MS, getCurrentUv, getUsableWeather, selectWeatherAfterRefresh } from "./domain/weather";
 import {
   fetchWeather,
   isAbortError,
@@ -65,6 +65,8 @@ interface WeatherState {
 const HOUR_MS = 60 * 60 * 1000;
 /** Coming back to the app refreshes only when the data is older than this. */
 const REFRESH_ON_RESUME_AFTER_MS = 10 * 60 * 1000;
+/** Periodically refresh while the tab stays visible so fast UV changes stay current. */
+const AUTO_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 /** Background retries after a failed refresh: 20 s, 40 s, 60 s. */
 const AUTO_RETRY_DELAYS_MS = [20_000, 40_000, 60_000];
 const NAV_TABS = [
@@ -119,6 +121,7 @@ function App() {
   const activeLocation = useRef(location);
   const latestWeather = useRef(weatherState);
   const latestError = useRef<AppError | null>(error);
+  const isWeatherLoadingRef = useRef(isWeatherLoading);
   const languageRef = useRef(settings.language);
   const retryTimer = useRef<number | undefined>(undefined);
   const autoRetries = useRef(0);
@@ -131,6 +134,7 @@ function App() {
   const language = settings.language;
   languageRef.current = language;
   latestError.current = error;
+  isWeatherLoadingRef.current = isWeatherLoading;
 
   const currentTodayKey = todayKey(now);
   const todayLog = useMemo(
@@ -143,7 +147,7 @@ function App() {
   const weatherAge = placeWeather ? now.getTime() - new Date(placeWeather.fetchedAt).getTime() : Number.POSITIVE_INFINITY;
   const weather = getUsableWeather(placeWeather, now);
   const currentUv = getCurrentUv(weather, now);
-  const uvIsEstimate = currentUv !== null && (weatherAge >= HOUR_MS || weather?.uvIndex === null);
+  const uvIsEstimate = currentUv !== null && (weatherAge >= CURRENT_UV_MAX_AGE_MS || weather?.uvIndex === null);
   const locationLabel = useMemo(() => formatLocation(location, language), [location, language]);
 
   const recommendation = useMemo(
@@ -202,7 +206,21 @@ function App() {
     const startClock = () => {
       stopClock();
       if (document.visibilityState === "visible") {
-        timer = window.setInterval(() => setNow(new Date()), 30_000);
+        timer = window.setInterval(() => {
+          setNow(new Date());
+          const place = activeLocation.current;
+          const current = latestWeather.current;
+          const age = current ? Date.now() - new Date(current.data.fetchedAt).getTime() : 0;
+          if (
+            place &&
+            navigator.onLine &&
+            !isWeatherLoadingRef.current &&
+            current?.key === weatherKey(place) &&
+            age >= AUTO_REFRESH_INTERVAL_MS
+          ) {
+            void refreshWeatherRef.current(place);
+          }
+        }, 30_000);
       }
     };
     const onVisibilityChange = () => {
@@ -763,7 +781,7 @@ function HomePage({
         <p className="data-status" role="status">
           {isWeatherLoading && weather ? <span className="pulse" aria-hidden="true" /> : null}
           {isWeatherLoading && weather ? t(language, "refreshing") : status}
-          {weather?.uvSource === "airQuality" ? ` · ${t(language, "uvFromBackup")}` : ""}
+          {weather?.uvSource === "forecast" ? ` · ${t(language, "uvFromBackup")}` : ""}
         </p>
       </section>
 

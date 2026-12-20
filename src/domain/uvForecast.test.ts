@@ -99,4 +99,14 @@ describe("UV forecast analysis", () => {
     ];
     expect(getUvAt(points, new Date("2026-09-30T04:15:00Z"))).toBe(3.7);
   });
+
+  it("linearly interpolates between consecutive valid hourly instant points", () => {
+    const points = [
+      { time: "2026-09-30T04:00:00.000Z", uvIndex: 2.0 },
+      { time: "2026-09-30T05:00:00.000Z", uvIndex: 1.0 }
+    ];
+    expect(getUvAt(points, new Date("2026-09-30T04:00:00.000Z"))).toBeCloseTo(2.0, 5);
+    expect(getUvAt(points, new Date("2026-09-30T04:30:00.000Z"))).toBeCloseTo(1.5, 5);
+    expect(getUvAt(points, new Date("2026-09-30T05:00:00.000Z"))).toBeCloseTo(1.0, 5);
+  });
 });

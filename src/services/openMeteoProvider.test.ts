@@ -160,7 +160,7 @@ describe("Open-Meteo provider hardening", () => {
     expect(weather.hourlyUv).toEqual([{ time: "2026-09-30T04:00:00.000Z", uvIndex: 5 }]);
   });
 
-  it("retries a stalled weather request, then tries the backup UV source before giving up", async () => {
+  it("retries stalled parallel weather and CAMS requests before giving up", async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn((_url: URL, options: RequestInit) => new Promise<Response>((_resolve, reject) => {
       options.signal?.addEventListener("abort", () => reject(new Error("aborted")));
@@ -168,26 +168,32 @@ describe("Open-Meteo provider hardening", () => {
     vi.stubGlobal("fetch", fetchMock);
     const request = fetchWeather({ id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" });
     const assertion = expect(request).rejects.toThrow("aborted");
-    await vi.advanceTimersByTimeAsync(8_000 + 700 + 12_000 + 10_000);
+    await vi.advanceTimersByTimeAsync(8_000 + 700 + 12_000);
     await assertion;
     const hosts = fetchMock.mock.calls.map((call) => new URL(String(call[0])).hostname);
-    expect(hosts).toEqual(["api.open-meteo.com", "api.open-meteo.com", "air-quality-api.open-meteo.com"]);
+    expect(hosts.filter((host) => host === "air-quality-api.open-meteo.com")).toHaveLength(2);
+    expect(hosts.filter((host) => host === "api.open-meteo.com")).toHaveLength(2);
   });
 
-  it("recovers when the first weather attempt fails", async () => {
+  it("recovers when the first CAMS UV attempt fails", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-30T04:30:00Z"));
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      .mockResolvedValueOnce(jsonResponse({ hourly: { time: ["2026-09-30T04:00:00Z"], uv_index: [6.1] } }));
+    let airQualityCalls = 0;
+    const fetchMock = vi.fn(async (url: URL) => {
+      if (String(url).includes("air-quality")) {
+        airQualityCalls += 1;
+        if (airQualityCalls === 1) throw new TypeError("Failed to fetch");
+        return jsonResponse({ hourly: { time: ["2026-09-30T04:00:00Z"], uv_index: [6.1] } });
+      }
+      return jsonResponse({ current: { temperature_2m: 20, weather_code: 0 } });
+    });
     vi.stubGlobal("fetch", fetchMock);
     const request = fetchWeather({ id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" });
     await vi.advanceTimersByTimeAsync(700);
     const weather = await request;
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(airQualityCalls).toBe(2);
     expect(weather.uvIndex).toBe(6.1);
-    expect(weather.uvSource).toBe("forecast");
+    expect(weather.uvSource).toBe("airQuality");
   });
 
   it("does not retry a request the server rejected as invalid", async () => {
@@ -258,7 +264,7 @@ describe("Open-Meteo provider hardening", () => {
       caught = error;
     }
     expect(isAbortError(caught)).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("tolerates small server clock skew while still rejecting far-future current readings", async () => {
@@ -315,23 +321,81 @@ describe("Open-Meteo provider hardening", () => {
   it("respects numeric Retry-After headers on 429 responses", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-30T04:30:00Z"));
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 429,
-        headers: new Headers({ "retry-after": "2" }),
-        json: async () => ({})
-      } as Response)
-      .mockResolvedValueOnce(jsonResponse({ hourly: { time: ["2026-09-30T04:00:00Z"], uv_index: [4.4] } }));
+    let airQualityCalls = 0;
+    const fetchMock = vi.fn(async (url: URL) => {
+      if (String(url).includes("air-quality")) {
+        airQualityCalls += 1;
+        if (airQualityCalls === 1) {
+          return {
+            ok: false,
+            status: 429,
+            headers: new Headers({ "retry-after": "2" }),
+            json: async () => ({})
+          } as Response;
+        }
+        return jsonResponse({ hourly: { time: ["2026-09-30T04:00:00Z"], uv_index: [4.4] } });
+      }
+      return jsonResponse({ current: { temperature_2m: 19, weather_code: 1 } });
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const pending = fetchWeather({ id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" });
     await vi.advanceTimersByTimeAsync(1_500);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(airQualityCalls).toBe(1);
     await vi.advanceTimersByTimeAsync(500);
     const weather = await pending;
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(airQualityCalls).toBe(2);
     expect(weather.uvIndex).toBe(4.4);
+  });
+
+  it("prefers interpolated CAMS UV over inflated forecast UV while keeping forecast weather", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-20T05:30:00Z"));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) =>
+        String(url).includes("air-quality")
+          ? jsonResponse({
+              timezone: "Asia/Shanghai",
+              current: { time: "2026-12-20T05:00:00Z", uv_index: 1.5 },
+              hourly: { time: ["2026-12-20T05:00:00Z", "2026-12-20T06:00:00Z"], uv_index: [1.5, 0.9] }
+            })
+          : jsonResponse({
+              timezone: "Asia/Shanghai",
+              current: { time: "2026-12-20T05:00:00Z", temperature_2m: 6.4, weather_code: 0, uv_index: 3.8 },
+              hourly: { time: ["2026-12-20T05:00:00Z", "2026-12-20T06:00:00Z"], uv_index: [3.8, 3.1] }
+            })
+      )
+    );
+
+    const weather = await fetchWeather({ id: "sh", name: "Shanghai", latitude: 31.23, longitude: 121.47, source: "manual" });
+    expect(weather.uvSource).toBe("airQuality");
+    expect(weather.uvIndex).toBeCloseTo(1.2, 5);
+    expect(weather.temperatureC).toBe(6.4);
+    expect(weather.weatherCode).toBe(0);
+    expect(weather.timezone).toBe("Asia/Shanghai");
+  });
+
+  it("falls back to forecast UV and shifts preceding-hour timestamps back 1 hour when CAMS is unavailable", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-30T04:30:00Z"));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) =>
+        String(url).includes("air-quality")
+          ? ({ ok: false, status: 503, json: async () => ({}) } as Response)
+          : jsonResponse({
+              timezone: "Asia/Shanghai",
+              hourly: { time: ["2026-09-30T05:00:00Z"], uv_index: [3.4] }
+            })
+      )
+    );
+
+    const request = fetchWeather({ id: "test", name: "Test", latitude: 31.23, longitude: 121.47, source: "manual" });
+    await vi.advanceTimersByTimeAsync(700);
+    const weather = await request;
+    expect(weather.uvSource).toBe("forecast");
+    expect(weather.uvIndex).toBe(3.4);
+    expect(weather.hourlyUv[0].time).toBe("2026-09-30T04:00:00.000Z");
   });
 });

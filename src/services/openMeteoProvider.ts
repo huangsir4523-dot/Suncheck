@@ -1,6 +1,7 @@
 import type { Language, SavedLocation, SearchResult, UvPoint, WeatherSnapshot } from "../types";
+import { getUvAt } from "../domain/uvForecast";
 import { safeCityInput, safeDisplayText } from "../security/sanitize";
-import { isValidLatitude, isValidLongitude, sanitizeLocation, sanitizeUvValue, sanitizeWeatherSnapshot } from "../security/validation";
+import { isValidLatitude, isValidLongitude, safeTimeZone, sanitizeLocation, sanitizeUvValue, sanitizeWeatherSnapshot } from "../security/validation";
 
 const FORECAST_URL = "https://api.open-meteo.com/v1/forecast";
 // Independent Open-Meteo host (CAMS model) used as a UV fallback when the main forecast is down or has no UV.
@@ -68,6 +69,10 @@ interface ReverseGeocodingResponse {
 
 interface AirQualityResponse {
   timezone?: string;
+  current?: {
+    time?: string | number;
+    uv_index?: number;
+  };
   hourly?: {
     time?: Array<string | number>;
     uv_index?: Array<number | null>;
@@ -178,12 +183,15 @@ async function fetchJsonWithRetry(
   throw lastError;
 }
 
-function parseHourlyUv(hourly: { time?: Array<string | number>; uv_index?: Array<number | null> } | undefined): UvPoint[] {
+function parseHourlyUv(
+  hourly: { time?: Array<string | number>; uv_index?: Array<number | null> } | undefined,
+  timeOffsetMs = 0
+): UvPoint[] {
   const times = Array.isArray(hourly?.time) ? hourly.time : [];
   const uvValues = Array.isArray(hourly?.uv_index) ? hourly.uv_index : [];
   return times
     .map((time, index) => ({
-      time: forecastTime(time),
+      time: forecastTime(time, timeOffsetMs),
       uvIndex: sanitizeUvValue(uvValues[index])
     }))
     .filter((point): point is UvPoint => point.time !== null);
@@ -199,31 +207,27 @@ function assertValidLocation(location: SavedLocation): void {
   }
 }
 
-function currentHourlyUv(hourly: UvPoint[], now: Date): number | null {
-  const nowMs = now.getTime();
-  for (const point of hourly) {
-    const age = nowMs - new Date(point.time).getTime();
-    if (age >= 0 && age < HOUR_MS) {
-      const value = sanitizeUvValue(point.uvIndex);
-      if (value !== null) return value;
-    }
-  }
-  return null;
+function freshCurrentUv(current: { time?: string | number; uv_index?: number } | undefined, now: Date): number | null {
+  const currentTime = forecastTime(current?.time);
+  const currentAge = currentTime ? now.getTime() - new Date(currentTime).getTime() : Number.POSITIVE_INFINITY;
+  return currentAge >= -CLOCK_SKEW_TOLERANCE_MS && currentAge < HOUR_MS ? sanitizeUvValue(current?.uv_index) : null;
 }
 
-function forecastTime(value: unknown): string | null {
+function forecastTime(value: unknown, offsetMs = 0): string | null {
   // Unix seconds are requested; ISO strings must carry a timezone to be unambiguous.
   if (typeof value !== "number" &&
       (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value))) return null;
   const parsed = new Date(typeof value === "number" ? value * 1000 : value);
-  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+  if (!Number.isFinite(parsed.getTime())) return null;
+  const shifted = new Date(parsed.getTime() + offsetMs);
+  return Number.isFinite(shifted.getTime()) ? shifted.toISOString() : null;
 }
 
 function locationUrl(base: string, location: SavedLocation): URL {
   const url = new URL(base);
   url.searchParams.set("latitude", String(location.latitude));
   url.searchParams.set("longitude", String(location.longitude));
-  url.searchParams.set("forecast_days", "2");
+  url.searchParams.set("forecast_days", "3");
   url.searchParams.set("timezone", "auto");
   url.searchParams.set("timeformat", "unixtime");
   return url;
@@ -232,59 +236,58 @@ function locationUrl(base: string, location: SavedLocation): URL {
 export async function fetchWeather(location: SavedLocation, signal?: AbortSignal): Promise<WeatherSnapshot> {
   assertValidLocation(location);
   if (signal?.aborted) throw createAbortError();
-  const url = locationUrl(FORECAST_URL, location);
-  url.searchParams.set("current", "temperature_2m,weather_code,uv_index");
-  url.searchParams.set("hourly", "uv_index");
+  const camsUrl = locationUrl(AIR_QUALITY_URL, location);
+  camsUrl.searchParams.set("current", "uv_index");
+  camsUrl.searchParams.set("hourly", "uv_index");
 
-  let data: ForecastResponse | null = null;
-  let forecastError: unknown = null;
-  try {
-    const raw = await fetchJsonWithRetry(url, WEATHER_ATTEMPT_TIMEOUTS_MS, signal);
-    data = typeof raw === "object" && raw !== null ? (raw as ForecastResponse) : null;
-  } catch (error) {
-    if (signal?.aborted) throw createAbortError();
-    forecastError = error;
+  const forecastUrl = locationUrl(FORECAST_URL, location);
+  forecastUrl.searchParams.set("current", "temperature_2m,weather_code,uv_index");
+  forecastUrl.searchParams.set("hourly", "uv_index");
+
+  const [camsOutcome, forecastOutcome] = await Promise.allSettled([
+    fetchJsonWithRetry(camsUrl, WEATHER_ATTEMPT_TIMEOUTS_MS, signal),
+    fetchJsonWithRetry(forecastUrl, WEATHER_ATTEMPT_TIMEOUTS_MS, signal)
+  ]);
+  if (signal?.aborted) throw createAbortError();
+  if (camsOutcome.status === "rejected" && forecastOutcome.status === "rejected") {
+    throw camsOutcome.reason;
   }
 
-  let hourlyUv = parseHourlyUv(data?.hourly);
-  let timezone = safeDisplayText(data?.timezone);
-  let uvSource: WeatherSnapshot["uvSource"] = "forecast";
-
-  if (!hasUv(hourlyUv)) {
-    // The main forecast failed or came back without UV: try the independent air-quality endpoint.
-    try {
-      const fallbackUrl = locationUrl(AIR_QUALITY_URL, location);
-      fallbackUrl.searchParams.set("hourly", "uv_index");
-      const rawFallback = await fetchJsonWithRetry(fallbackUrl, [FALLBACK_TIMEOUT_MS], signal);
-      const fallback = typeof rawFallback === "object" && rawFallback !== null ? (rawFallback as AirQualityResponse) : null;
-      const fallbackUv = parseHourlyUv(fallback?.hourly);
-      if (hasUv(fallbackUv)) {
-        hourlyUv = fallbackUv;
-        timezone = timezone || safeDisplayText(fallback?.timezone);
-        uvSource = "airQuality";
-      }
-    } catch (fallbackError) {
-      if (signal?.aborted) throw createAbortError();
-      console.warn("[Suncheck] UV fallback request failed", fallbackError);
-    }
-  }
-
-  if (forecastError && !hasUv(hourlyUv)) throw forecastError;
-
-  const now = new Date();
-  const currentTime = forecastTime(data?.current?.time);
-  const currentAge = currentTime ? now.getTime() - new Date(currentTime).getTime() : Number.POSITIVE_INFINITY;
-  const currentUv =
-    uvSource === "forecast" && currentAge >= -CLOCK_SKEW_TOLERANCE_MS && currentAge < HOUR_MS
-      ? sanitizeUvValue(data?.current?.uv_index)
+  const camsData =
+    camsOutcome.status === "fulfilled" && typeof camsOutcome.value === "object" && camsOutcome.value !== null
+      ? (camsOutcome.value as AirQualityResponse)
+      : null;
+  const forecastData =
+    forecastOutcome.status === "fulfilled" && typeof forecastOutcome.value === "object" && forecastOutcome.value !== null
+      ? (forecastOutcome.value as ForecastResponse)
       : null;
 
+  const now = new Date();
+  const camsHourlyUv = parseHourlyUv(camsData?.hourly, 0);
+  const camsCurrentUv = freshCurrentUv(camsData?.current, now);
+  // Open-Meteo /v1/forecast hourly UV is a preceding-hour mean [T - 1h, T], so shift timestamps back 1 hour.
+  const forecastHourlyUv = parseHourlyUv(forecastData?.hourly, -HOUR_MS);
+  const forecastCurrentUv = freshCurrentUv(forecastData?.current, now);
+
+  const useCamsUv = hasUv(camsHourlyUv) || camsCurrentUv !== null;
+  const useForecastUv = !useCamsUv && (hasUv(forecastHourlyUv) || forecastCurrentUv !== null);
+  if (!useCamsUv && !useForecastUv) {
+    if (camsOutcome.status === "rejected") throw camsOutcome.reason;
+    if (forecastOutcome.status === "rejected") throw forecastOutcome.reason;
+  }
+
+  const uvSource: WeatherSnapshot["uvSource"] = useForecastUv ? "forecast" : "airQuality";
+  const hourlyUv = useForecastUv ? forecastHourlyUv : camsHourlyUv.length > 0 ? camsHourlyUv : forecastHourlyUv;
+  const interpolatedHourlyUv = sanitizeUvValue(getUvAt(hourlyUv, now));
+  const uvIndex = useForecastUv ? (forecastCurrentUv ?? interpolatedHourlyUv) : (interpolatedHourlyUv ?? camsCurrentUv);
+  const timezone = safeTimeZone(safeDisplayText(forecastData?.timezone)) ?? safeTimeZone(safeDisplayText(camsData?.timezone));
+
   return sanitizeWeatherSnapshot({
-    uvIndex: currentUv ?? currentHourlyUv(hourlyUv, now),
-    weatherCode: data?.current?.weather_code ?? null,
-    temperatureC: data?.current?.temperature_2m ?? null,
+    uvIndex,
+    weatherCode: forecastData?.current?.weather_code ?? null,
+    temperatureC: forecastData?.current?.temperature_2m ?? null,
     fetchedAt: now.toISOString(),
-    timezone: timezone || undefined,
+    timezone,
     uvSource,
     hourlyUv
   });

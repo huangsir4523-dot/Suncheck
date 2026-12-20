@@ -79,16 +79,29 @@ export function getUvForecastSummary(points: UvPoint[], now = new Date()): UvFor
   };
 }
 
-/** UV for the forecast hour that contains `now`, or null when that hour is missing. */
+/** UV for the forecast hour that contains `now`, linearly interpolated when the next hour is present. */
 export function getUvAt(points: UvPoint[], now = new Date()): number | null {
   const time = now.getTime();
   if (!Number.isFinite(time)) return null;
+  let startMs: number | null = null;
+  let startUv: number | null = null;
   for (const candidate of points) {
     const start = new Date(candidate.time).getTime();
     if (!Number.isFinite(start) || start > time || time >= start + HOUR_MS) continue;
     if (typeof candidate.uvIndex === "number" && Number.isFinite(candidate.uvIndex) && candidate.uvIndex >= 0) {
-      return candidate.uvIndex;
+      startMs = start;
+      startUv = candidate.uvIndex;
+      break;
     }
   }
-  return null;
+  if (startMs === null || startUv === null) return null;
+  const nextMs = startMs + HOUR_MS;
+  for (const candidate of points) {
+    const candidateMs = new Date(candidate.time).getTime();
+    if (candidateMs !== nextMs) continue;
+    if (typeof candidate.uvIndex === "number" && Number.isFinite(candidate.uvIndex) && candidate.uvIndex >= 0) {
+      return startUv + ((time - startMs) / HOUR_MS) * (candidate.uvIndex - startUv);
+    }
+  }
+  return startUv;
 }
