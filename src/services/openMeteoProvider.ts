@@ -4,7 +4,7 @@ import { safeCityInput, safeDisplayText } from "../security/sanitize";
 import { isValidLatitude, isValidLongitude, safeTimeZone, sanitizeLocation, sanitizeUvValue, sanitizeWeatherSnapshot } from "../security/validation";
 
 const FORECAST_URL = "https://api.open-meteo.com/v1/forecast";
-// Independent Open-Meteo host (CAMS model) used as a UV fallback when the main forecast is down or has no UV.
+// Primary Open-Meteo UV host (ECMWF CAMS model): instant timestamps with aerosol, ozone, elevation, and cloud attenuation.
 const AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality";
 const GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search";
 const REVERSE_GEOCODING_URL = "https://api.bigdatacloud.net/data/reverse-geocode-client";
@@ -54,6 +54,7 @@ interface GeocodingResponse {
     admin1?: string;
     latitude?: number;
     longitude?: number;
+    population?: number;
   }>;
 }
 
@@ -269,8 +270,10 @@ export async function fetchWeather(location: SavedLocation, signal?: AbortSignal
   const forecastHourlyUv = parseHourlyUv(forecastData?.hourly, -HOUR_MS);
   const forecastCurrentUv = freshCurrentUv(forecastData?.current, now);
 
-  const useCamsUv = hasUv(camsHourlyUv) || camsCurrentUv !== null;
-  const useForecastUv = !useCamsUv && (hasUv(forecastHourlyUv) || forecastCurrentUv !== null);
+  const camsNowUv = sanitizeUvValue(getUvAt(camsHourlyUv, now)) ?? camsCurrentUv;
+  const forecastNowUv = forecastCurrentUv ?? sanitizeUvValue(getUvAt(forecastHourlyUv, now));
+  const useCamsUv = camsNowUv !== null || (hasUv(camsHourlyUv) && forecastNowUv === null);
+  const useForecastUv = !useCamsUv && (forecastNowUv !== null || hasUv(forecastHourlyUv));
   if (!useCamsUv && !useForecastUv) {
     if (camsOutcome.status === "rejected") throw camsOutcome.reason;
     if (forecastOutcome.status === "rejected") throw forecastOutcome.reason;
@@ -278,8 +281,7 @@ export async function fetchWeather(location: SavedLocation, signal?: AbortSignal
 
   const uvSource: WeatherSnapshot["uvSource"] = useForecastUv ? "forecast" : "airQuality";
   const hourlyUv = useForecastUv ? forecastHourlyUv : camsHourlyUv.length > 0 ? camsHourlyUv : forecastHourlyUv;
-  const interpolatedHourlyUv = sanitizeUvValue(getUvAt(hourlyUv, now));
-  const uvIndex = useForecastUv ? (forecastCurrentUv ?? interpolatedHourlyUv) : (interpolatedHourlyUv ?? camsCurrentUv);
+  const uvIndex = useForecastUv ? forecastNowUv : camsNowUv;
   const timezone = safeTimeZone(safeDisplayText(forecastData?.timezone)) ?? safeTimeZone(safeDisplayText(camsData?.timezone));
 
   return sanitizeWeatherSnapshot({
@@ -291,6 +293,15 @@ export async function fetchWeather(location: SavedLocation, signal?: AbortSignal
     uvSource,
     hourlyUv
   });
+}
+
+function geocodingUrl(name: string, language: Language): URL {
+  const url = new URL(GEOCODING_URL);
+  url.searchParams.set("name", name);
+  url.searchParams.set("count", "8");
+  url.searchParams.set("language", language);
+  url.searchParams.set("format", "json");
+  return url;
 }
 
 export async function searchCities(query: string, language: Language, signal?: AbortSignal): Promise<SearchResult[]> {
@@ -307,16 +318,30 @@ export async function searchCities(query: string, language: Language, signal?: A
     return cached.results.map((item) => ({ ...item }));
   }
 
-  const url = new URL(GEOCODING_URL);
-  url.searchParams.set("name", cityInput);
-  url.searchParams.set("count", "8");
-  url.searchParams.set("language", language);
-  url.searchParams.set("format", "json");
+  // Open-Meteo Geocoding exact-matches bare 2–4 character Chinese names while GeoNames stores many cities with a trailing 市.
+  const queryCitySuffix = /^[\p{Script=Han}]{2,4}$/u.test(cityInput) && !/[市区县州省镇乡旗盟]$/u.test(cityInput);
+  let rawResults: NonNullable<GeocodingResponse["results"]> = [];
+  if (queryCitySuffix) {
+    const outcomes = await Promise.allSettled([
+      fetchJsonWithRetry(geocodingUrl(cityInput, language), WEATHER_ATTEMPT_TIMEOUTS_MS, signal),
+      fetchJsonWithRetry(geocodingUrl(`${cityInput}市`, language), WEATHER_ATTEMPT_TIMEOUTS_MS, signal)
+    ]);
+    if (signal?.aborted) throw createAbortError();
+    const fulfilled = outcomes.filter((outcome): outcome is PromiseFulfilledResult<unknown> => outcome.status === "fulfilled");
+    if (fulfilled.length === 0) {
+      throw (outcomes[0] as PromiseRejectedResult).reason;
+    }
+    for (const outcome of fulfilled) {
+      const data = typeof outcome.value === "object" && outcome.value !== null ? (outcome.value as GeocodingResponse) : null;
+      if (Array.isArray(data?.results)) rawResults.push(...data.results);
+    }
+  } else {
+    const raw = await fetchJsonWithRetry(geocodingUrl(cityInput, language), WEATHER_ATTEMPT_TIMEOUTS_MS, signal);
+    const data = typeof raw === "object" && raw !== null ? (raw as GeocodingResponse) : null;
+    rawResults = Array.isArray(data?.results) ? data.results : [];
+  }
 
-  const raw = await fetchJsonWithRetry(url, WEATHER_ATTEMPT_TIMEOUTS_MS, signal);
-  const data = typeof raw === "object" && raw !== null ? (raw as GeocodingResponse) : null;
-  const rawResults = Array.isArray(data?.results) ? data.results : [];
-  const results: SearchResult[] = [];
+  const ranked: Array<{ item: SearchResult; population: number }> = [];
   const seenIds = new Set<string>();
 
   for (const result of rawResults) {
@@ -331,16 +356,25 @@ export async function searchCities(query: string, language: Language, signal?: A
     seenIds.add(id);
     const country = safeDisplayText(result.country);
     const admin1 = safeDisplayText(result.admin1);
+    const population = typeof result.population === "number" && Number.isFinite(result.population) ? result.population : -1;
 
-    results.push({
-      id,
-      name,
-      ...(country ? { country } : {}),
-      ...(admin1 ? { admin1 } : {}),
-      latitude,
-      longitude
+    ranked.push({
+      item: {
+        id,
+        name,
+        ...(country ? { country } : {}),
+        ...(admin1 ? { admin1 } : {}),
+        latitude,
+        longitude
+      },
+      population
     });
   }
+
+  if (queryCitySuffix) {
+    ranked.sort((left, right) => right.population - left.population);
+  }
+  const results = ranked.slice(0, 8).map((entry) => entry.item);
 
   if (citySearchCache.size >= MAX_CITY_CACHE_ENTRIES) {
     const oldestKey = citySearchCache.keys().next().value;

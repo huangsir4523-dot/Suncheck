@@ -125,6 +125,7 @@ function App() {
   const languageRef = useRef(settings.language);
   const retryTimer = useRef<number | undefined>(undefined);
   const autoRetries = useRef(0);
+  const lastRefreshAttemptAt = useRef(0);
 
   // Skip redundant localStorage writes on initial hydration or cross-tab sync updates.
   const skipSettingsSave = useRef(true);
@@ -207,16 +208,18 @@ function App() {
       stopClock();
       if (document.visibilityState === "visible") {
         timer = window.setInterval(() => {
-          setNow(new Date());
+          const nowMs = Date.now();
+          setNow(new Date(nowMs));
           const place = activeLocation.current;
           const current = latestWeather.current;
-          const age = current ? Date.now() - new Date(current.data.fetchedAt).getTime() : 0;
+          const age = current ? nowMs - new Date(current.data.fetchedAt).getTime() : 0;
           if (
             place &&
             navigator.onLine &&
             !isWeatherLoadingRef.current &&
             current?.key === weatherKey(place) &&
-            age >= AUTO_REFRESH_INTERVAL_MS
+            age >= AUTO_REFRESH_INTERVAL_MS &&
+            nowMs - lastRefreshAttemptAt.current >= AUTO_REFRESH_INTERVAL_MS
           ) {
             void refreshWeatherRef.current(place);
           }
@@ -282,6 +285,7 @@ function App() {
         return;
       }
 
+      lastRefreshAttemptAt.current = Date.now();
       const controller = new AbortController();
       weatherAbort.current = controller;
       setIsWeatherLoading(true);
@@ -900,7 +904,8 @@ const UV_DIAL_SEGMENTS = UV_DIAL_BANDS.map((segment) => {
 });
 
 const UvDial = memo(function UvDial({ uv, language, loading }: { uv: number | null; language: Language; loading: boolean }) {
-  const band = uv === null ? null : getUvBand(uv);
+  const displayUv = uv === null ? null : Math.round(uv * 10) / 10;
+  const band = displayUv === null ? null : getUvBand(displayUv);
   const marker = uv === null ? null : uvDialPoint(uv);
 
   return (
@@ -1089,7 +1094,7 @@ const UvTrend = memo(function UvTrend({ language, weather, now }: { language: La
   const points = useMemo(() => {
     const start = nowMs - HOUR_MS;
     const end = nowMs + 12 * HOUR_MS;
-    return parsedHourly.filter((point) => point.timeMs >= start && point.timeMs <= end).slice(0, 13);
+    return parsedHourly.filter((point) => point.timeMs > start && point.timeMs <= end).slice(0, 13);
   }, [parsedHourly, nowMs]);
 
   const maxUv = useMemo(() => Math.max(8, ...points.map((point) => point.uvIndex ?? 0)), [points]);
@@ -1103,6 +1108,7 @@ const UvTrend = memo(function UvTrend({ language, weather, now }: { language: La
         <div className="uv-bars" role="list" aria-label={t(language, "uvTrend")} tabIndex={0}>
           {points.map((point) => {
             const uv = point.uvIndex;
+            const bandUv = uv === null ? null : Math.round(uv * 10) / 10;
             const hour = formatHour(point.date, language, weather?.timezone);
             const isNow = point.timeMs <= nowMs && nowMs < point.timeMs + HOUR_MS;
             return (
@@ -1114,7 +1120,7 @@ const UvTrend = memo(function UvTrend({ language, weather, now }: { language: La
               >
                 <small className="uv-value">{uv === null ? "—" : uv.toFixed(1)}</small>
                 <div className="uv-bar-track">
-                  <span className={`uv-fill uv-${uv === null ? "missing" : getUvBand(uv)}`} style={{ height: `${Math.max(8, ((uv ?? 0) / maxUv) * 100)}%` }} />
+                  <span className={`uv-fill uv-${bandUv === null ? "missing" : getUvBand(bandUv)}`} style={{ height: `${Math.max(8, ((uv ?? 0) / maxUv) * 100)}%` }} />
                 </div>
                 <small className="uv-hour">{isNow ? t(language, "now") : hour}</small>
               </div>

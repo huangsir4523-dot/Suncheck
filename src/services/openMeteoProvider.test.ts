@@ -141,10 +141,18 @@ describe("Open-Meteo provider hardening", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-30T04:30:00Z"));
     const city: SavedLocation = { id: "test", name: "Test", latitude: 1, longitude: 1, source: "manual" };
-    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({
-      current: { time: "2026-09-30T02:00:00Z", uv_index: 9 },
-      hourly: { time: ["2026-09-30T03:00:00Z", "2026-09-30T05:00:00Z"], uv_index: [8, 7] }
-    })));
+    vi.stubGlobal("fetch", vi.fn(async (url: URL) =>
+      String(url).includes("air-quality")
+        ? jsonResponse({
+            current: { time: "2026-09-30T02:00:00Z", uv_index: 9 },
+            hourly: { time: ["2026-09-30T03:00:00Z", "2026-09-30T05:00:00Z"], uv_index: [8, 7] }
+          })
+        : jsonResponse({
+            // Forecast timestamps are preceding-hour means, so 04:00Z is [03:00Z, 04:00Z) and 06:00Z is [05:00Z, 06:00Z).
+            current: { time: "2026-09-30T02:00:00Z", uv_index: 9 },
+            hourly: { time: ["2026-09-30T04:00:00Z", "2026-09-30T06:00:00Z"], uv_index: [8, 7] }
+          })
+    ));
     expect((await fetchWeather(city)).uvIndex).toBeNull();
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({
       hourly: { time: ["2026-09-30T04:00:00Z"], uv_index: [4.2] }
@@ -287,11 +295,17 @@ describe("Open-Meteo provider hardening", () => {
     // 1 hour ahead (genuinely future): still rejected.
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        jsonResponse({
-          current: { time: "2026-09-30T05:30:00Z", uv_index: 9.0 },
-          hourly: { time: ["2026-09-30T05:00:00Z"], uv_index: [6] }
-        })
+      vi.fn(async (url: URL) =>
+        String(url).includes("air-quality")
+          ? jsonResponse({
+              current: { time: "2026-09-30T05:30:00Z", uv_index: 9.0 },
+              hourly: { time: ["2026-09-30T05:00:00Z"], uv_index: [6] }
+            })
+          : jsonResponse({
+              // Preceding-hour mean at 06:00Z represents [05:00Z, 06:00Z), still in the future at 04:30Z.
+              current: { time: "2026-09-30T05:30:00Z", uv_index: 9.0 },
+              hourly: { time: ["2026-09-30T06:00:00Z"], uv_index: [6] }
+            })
       )
     );
     expect((await fetchWeather(city)).uvIndex).toBeNull();
@@ -397,5 +411,66 @@ describe("Open-Meteo provider hardening", () => {
     expect(weather.uvSource).toBe("forecast");
     expect(weather.uvIndex).toBe(3.4);
     expect(weather.hourlyUv[0].time).toBe("2026-09-30T04:00:00.000Z");
+  });
+
+  it("falls back to forecast UV when CAMS has only future hours and misses the current hour", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-30T04:30:00Z"));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) =>
+        String(url).includes("air-quality")
+          ? jsonResponse({
+              timezone: "Asia/Shanghai",
+              hourly: { time: ["2026-09-30T06:00:00Z"], uv_index: [4.5] }
+            })
+          : jsonResponse({
+              timezone: "Asia/Shanghai",
+              current: { time: "2026-09-30T04:30:00Z", temperature_2m: 24, weather_code: 1, uv_index: 5.1 },
+              hourly: { time: ["2026-09-30T05:00:00Z"], uv_index: [5.1] }
+            })
+      )
+    );
+
+    const weather = await fetchWeather({ id: "test", name: "Test", latitude: 21.27, longitude: 110.36, source: "manual" });
+    expect(weather.uvSource).toBe("forecast");
+    expect(weather.uvIndex).toBe(5.1);
+  });
+
+  it("queries both bare and 市-suffixed Chinese city names and ranks merged results by population", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) => {
+        const name = new URL(String(url)).searchParams.get("name");
+        if (name === "珠海") {
+          return jsonResponse({
+            results: [{ id: 1, name: "珠海", admin1: "山东", country: "中国", latitude: 35.87, longitude: 119.99 }]
+          });
+        }
+        if (name === "珠海市") {
+          return jsonResponse({
+            results: [
+              { id: 2, name: "珠海市", admin1: "广东", country: "中国", latitude: 22.27, longitude: 113.56, population: 2207090 }
+            ]
+          });
+        }
+        if (name === "湛江") return jsonResponse({ results: [] });
+        if (name === "湛江市") {
+          return jsonResponse({
+            results: [
+              { id: 3, name: "湛江市", admin1: "广东", country: "中国", latitude: 21.23, longitude: 110.38, population: 1392493 }
+            ]
+          });
+        }
+        return jsonResponse({ results: [] });
+      })
+    );
+
+    const zhuhai = await searchCities("珠海", "zh");
+    expect(zhuhai[0].id).toBe("2");
+    expect(zhuhai[0].name).toBe("珠海市");
+
+    const zhanjiang = await searchCities("湛江", "zh");
+    expect(zhanjiang[0].name).toBe("湛江市");
   });
 });

@@ -1,4 +1,4 @@
-const CACHE_NAME = "suncheck-shell-v6";
+const CACHE_NAME = "suncheck-shell-v7";
 const BASE_PATH = new URL(self.registration.scope).pathname;
 const assetUrl = (path) => `${BASE_PATH}${path.replace(/^\/+/, "")}`;
 const SW_PATH = assetUrl("sw.js");
